@@ -3,6 +3,7 @@ import re
 import sys
 import time
 import base64
+import argparse
 import requests
 import json # Import the json library for config file handling
 import threading # Import threading for the lock
@@ -2493,15 +2494,76 @@ def run():
                 browser.close()
             print("Script finished.")
 
+def _read_config_file_quiet():
+    """Return the raw config dict without prompting.
+
+    Missing file -> None. Unreadable JSON -> False.
+    """
+    if not os.path.exists(CONFIG_FILE):
+        return None
+    try:
+        with open(CONFIG_FILE, 'r') as handle:
+            data = json.load(handle)
+    except json.JSONDecodeError as exc:
+        print(f"Error reading {CONFIG_FILE}: {exc}")
+        return False
+    if not isinstance(data, dict):
+        print(f"Error reading {CONFIG_FILE}: expected a JSON object.")
+        return False
+    return data
+
+
+def cmd_list_goodreads():
+    """Print the configured public Goodreads shelf and return an exit code.
+
+    Does not launch a browser and does not read the library card or PIN.
+    """
+    from goodreads_shelf import cmd_list_goodreads as _list_shelf
+
+    config = _read_config_file_quiet()
+    if config is False:
+        return 2
+    if config is None:
+        print(
+            f"{CONFIG_FILE} not found. Add GOODREADS_USER_ID (the numeric id from "
+            "your public profile URL). No Goodreads password is stored."
+        )
+        return 2
+    text, code = _list_shelf(config)
+    print(text)
+    return code
+
+
+def main(argv=None):
+    """CLI entry. No flags keeps the interactive Libby download flow."""
+    parser = argparse.ArgumentParser(description='Download Libby audiobooks.')
+    parser.add_argument(
+        '--list-goodreads',
+        action='store_true',
+        help=(
+            'Print title and author from the public Goodreads shelf in '
+            'libby_config.json (GOODREADS_USER_ID / GOODREADS_SHELF / '
+            'GOODREADS_METHOD) and exit. Does not sign in to Libby.'
+        ),
+    )
+    args = parser.parse_args(argv)
+    if args.list_goodreads:
+        return cmd_list_goodreads()
+    run()
+    return 0
+
+
 # --- How to Run ---
 if __name__ == "__main__":
     with open(RUN_LOG_FILE, 'w') as _log:
         _log_file = _log
         sys.stdout = _Tee(sys.__stdout__, _log)
         sys.stderr = _Tee(sys.__stderr__, _log)
+        code = 1
         try:
-            run()
+            code = main()
         finally:
             sys.stdout = sys.__stdout__
             sys.stderr = sys.__stderr__
             _log_file = None
+    sys.exit(code)
