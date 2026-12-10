@@ -1042,16 +1042,29 @@ SEARCH_NO_RESULTS_PHRASES = (
 _cached_library_key = ''
 
 
+class LibraryKeyError(Exception):
+    """Raised once when catalog search cannot start because the library slug is unknown."""
+
+
+_LIBRARY_NAME_STOP = {
+    'public', 'library', 'libraries', 'system', 'of', 'the', 'and', 'district',
+}
+
+
 def library_key_from_locations(url='', hrefs=()):
     """Pull a Libby library slug out of a URL or anchor hrefs.
 
-    Matches ``/search/<key>/search/...`` and ``libbyapp.com/<key>/shelf``.
+    Matches ``/library/<key>``, ``/search/<key>/search/...``, and
+    ``libbyapp.com/<key>/shelf``.
     """
     sources = [url or '']
     sources.extend(hrefs or [])
     for raw in sources:
         if not raw:
             continue
+        match = re.search(r'/library/([A-Za-z0-9_-]+)(?:/|$|\?)', raw)
+        if match and match.group(1) not in ('search', 'shelf'):
+            return match.group(1)
         match = re.search(r'/search/([^/?#]+)/search/', raw)
         if match and not match.group(1).startswith('query-'):
             return match.group(1)
@@ -1064,21 +1077,281 @@ def library_key_from_locations(url='', hrefs=()):
     return ''
 
 
-def build_libby_search_url(query, library_key='', audiobook_only=True):
-    """Libby catalog URL: ``/search/<lib>/search/query-<q>/format-audiobook/page-1``.
+def library_key_from_storage_dump(dump):
+    """Read a library slug from a localStorage JSON object or string."""
+    if dump is None:
+        return ''
+    if isinstance(dump, dict):
+        for field in ('preferredKey', 'LIBBY_LIBRARY_KEY', 'libraryKey', 'activeKey', 'baseKey'):
+            value = dump.get(field)
+            if isinstance(value, str) and re.fullmatch(r'[A-Za-z0-9_-]{2,40}', value.strip()):
+                return value.strip()
+        try:
+            blob = json.dumps(dump)
+        except TypeError:
+            blob = str(dump)
+    else:
+        blob = str(dump)
+    for pattern in (
+        r'/library/([A-Za-z0-9_-]+)',
+        r'"preferredKey"\s*:\s*"([A-Za-z0-9_-]+)"',
+        r'"baseKey"\s*:\s*"([A-Za-z0-9_-]+)"',
+        r'/search/([A-Za-z0-9_-]+)/search/',
+    ):
+        match = re.search(pattern, blob)
+        if match and not match.group(1).startswith('query-'):
+            return match.group(1)
+    return ''
 
-    LIVE TEST: the format-audiobook path segment. Without a library slug the
-    URL is ``/search/query-<q>/...`` so a signed-in session can still route.
+
+def library_key_candidates(name):
+    """Slug guesses for a library display name. Initials (``bpl``) come first."""
+    words = re.findall(r'[a-z0-9]+', (name or '').lower())
+    found = []
+
+    def add(value):
+        value = re.sub(r'[^a-z0-9]', '', value or '')
+        if len(value) >= 2 and value not in found:
+            found.append(value)
+
+    raw = (name or '').strip().lower()
+    if re.fullmatch(r'[a-z0-9_-]{2,40}', raw):
+        add(raw)
+    if words:
+        add(''.join(word[0] for word in words))
+    core = [word for word in words if word not in _LIBRARY_NAME_STOP]
+    if core:
+        add(''.join(core))
+        add(core[0])
+        if len(core) >= 2:
+            add(''.join(core[:2]))
+    if words:
+        add(''.join(words))
+    return found
+
+
+def library_names_match(requested, returned):
+    """True when two library names refer to the same system."""
+    def tokens(value):
+        return [
+            word for word in re.findall(r'[a-z0-9]+', (value or '').lower())
+            if word not in _LIBRARY_NAME_STOP
+        ]
+
+    left, right = tokens(requested), tokens(returned)
+    if not left or not right:
+        return False
+
+    def covered(source, dest):
+        return all(any(item == other or item in other or other in item for other in dest) for item in source)
+
+    return covered(left, right) or covered(right, left)
+
+
+def build_libby_search_url(query, library_key='', audiobook_only=True):
+    """Libby catalog URL: ``/search/<key>/search/query-<q>/format-audiobook/page-1``.
+
+    Raises LibraryKeyError when ``library_key`` is missing. A keyless URL is
+    what made Libby show "trouble fetching details about this library".
+    LIVE TEST: the format-audiobook path segment.
     """
+    key = (library_key or '').strip().strip('/')
+    if not key:
+        raise LibraryKeyError(
+            'Refusing to open a Libby search URL without a library key. '
+            'Set LIBBY_LIBRARY_KEY in libby_config.json '
+            '(the slug in https://libbyapp.com/library/<key>).'
+        )
     text = normalize_text(query) or str(query or '').strip()
     encoded = urllib.parse.quote(text, safe='')
     filt = ['format-audiobook'] if audiobook_only else []
-    key = (library_key or '').strip().strip('/')
-    if key:
-        segments = ['search', key, 'search', 'query-' + encoded, *filt, 'page-1']
-    else:
-        segments = ['search', 'query-' + encoded, *filt, 'page-1']
+    segments = ['search', urllib.parse.quote(key, safe=''), 'search', 'query-' + encoded, *filt, 'page-1']
     return 'https://libbyapp.com/' + '/'.join(segments)
+
+
+def _thunder_get(url):
+    response = requests.get(
+        url,
+        headers={'Accept': 'application/json', 'User-Agent': 'libby-goodreads-sync'},
+        timeout=20,
+    )
+    try:
+        body = response.json()
+    except Exception:
+        body = None
+    return response.status_code, body
+
+
+def lookup_library_key(library_name, get=None):
+    """Resolve OverDrive ``preferredKey`` from a library display name.
+
+    Tries ``GET /v2/libraries?query=<name>`` and then
+    ``GET /v2/libraries/<candidate>`` (``boston`` resolves to preferredKey ``bpl``).
+    ``get`` is ``callable(url) -> (status, json)`` for tests.
+    """
+    name = (library_name or '').strip()
+    if not name:
+        return ''
+    getter = get or _thunder_get
+    query_url = (
+        'https://thunder.api.overdrive.com/v2/libraries?'
+        + urllib.parse.urlencode({'query': name, 'perPage': 20})
+    )
+    try:
+        status, payload = getter(query_url)
+    except Exception:
+        status, payload = 0, None
+    if status == 200 and isinstance(payload, dict):
+        for item in payload.get('items') or []:
+            key = (item.get('preferredKey') or item.get('id') or '').strip()
+            if key and library_names_match(name, item.get('name') or ''):
+                return key
+    slug = name.strip().lower()
+    direct_candidates = []
+    if re.fullmatch(r'[a-z0-9_-]{2,40}', slug):
+        direct_candidates.append(slug)
+    for candidate in direct_candidates + library_key_candidates(name):
+        url = 'https://thunder.api.overdrive.com/v2/libraries/' + urllib.parse.quote(candidate, safe='')
+        try:
+            status, payload = getter(url)
+        except Exception:
+            continue
+        if status != 200 or not isinstance(payload, dict):
+            continue
+        key = (payload.get('preferredKey') or payload.get('id') or '').strip()
+        got_name = payload.get('name') or ''
+        if not key:
+            continue
+        if key.lower() == candidate.lower() and slug == candidate:
+            return key
+        if library_names_match(name, got_name):
+            return key
+    return ''
+
+
+def classify_thunder_media(items, title, author=''):
+    """``available``, ``hold``, ``not_owned``, or ``unknown`` from thunder media items.
+
+    Only an audiobook whose title and author match counts. A miss in the
+    result list is ``unknown`` (search again in Libby), not proof the library
+    lacks the title. ``isOwned`` false on the matching audiobook is not carried.
+    """
+    rows = []
+    owned_items = []
+    for index, item in enumerate(items or []):
+        if not isinstance(item, dict):
+            continue
+        type_info = item.get('type') or {}
+        type_id = type_info.get('id') if isinstance(type_info, dict) else str(type_info or '')
+        if type_id and type_id != 'audiobook':
+            continue
+        creator = item.get('firstCreatorName') or ''
+        if not creator:
+            for person in item.get('creators') or []:
+                if (person.get('role') or '').lower() in ('author', 'aut'):
+                    creator = person.get('name') or ''
+                    break
+        rows.append({
+            'title': item.get('title') or '',
+            'author': creator,
+            'format': 'audiobook',
+            'index': index,
+        })
+        owned_items.append(item)
+    chosen, status = pick_audiobook_search_result(rows, title, author)
+    if status != 'match':
+        return 'unknown'
+    item = owned_items[chosen['index']]
+    if item.get('isOwned') is False:
+        return 'not_owned'
+    copies = item.get('availableCopies') or 0
+    if item.get('isAvailable') or copies:
+        return 'available'
+    if item.get('isOwned') or item.get('isHoldable'):
+        return 'hold'
+    return 'unknown'
+
+
+def thunder_audiobook_verdict(library_key, title, author='', get=None):
+    """Ask thunder whether this library owns the audiobook.
+
+    Returns ``(available|hold|not_owned|unknown, detail)``. Network and HTTP
+    failures are ``unknown`` so the Libby UI can still try.
+    """
+    key = (library_key or '').strip()
+    if not key:
+        return 'unknown', 'no library key'
+    getter = get or _thunder_get
+    query = normalize_text(f'{title} {author}') or (title or '')
+    url = (
+        'https://thunder.api.overdrive.com/v2/libraries/'
+        + urllib.parse.quote(key, safe='')
+        + '/media?'
+        + urllib.parse.urlencode({
+            'query': query,
+            'format': 'audiobook-overdrive,audiobook-mp3',
+            'perPage': 20,
+        })
+    )
+    try:
+        status, payload = getter(url)
+    except Exception as exc:
+        return 'unknown', f'thunder media lookup failed ({exc})'
+    if status != 200 or not isinstance(payload, dict):
+        return 'unknown', f'thunder media HTTP {status}'
+    kind = classify_thunder_media(payload.get('items') or [], title, author)
+    return kind, ''
+
+
+def set_cached_library_key(key):
+    global _cached_library_key
+    _cached_library_key = (key or '').strip()
+
+
+def current_library_key():
+    return _cached_library_key
+
+
+def detect_library_key_from_page(page):
+    """Library slug from the signed-in URL, links, or localStorage. LIVE TEST."""
+    hrefs = []
+    try:
+        anchors = page.locator('a[href*="/library/"], a[href*="/search/"]')
+        count = min(anchors.count(), 40)
+        for index in range(count):
+            hrefs.append(anchors.nth(index).get_attribute('href') or '')
+    except Exception:
+        pass
+    url = ''
+    try:
+        url = page.url or ''
+    except Exception:
+        url = ''
+    key = library_key_from_locations(url, hrefs)
+    if key:
+        return key
+    dump = None
+    try:
+        dump = page.evaluate(
+            """() => {
+                const out = {};
+                try {
+                    for (let i = 0; i < localStorage.length; i++) {
+                        const k = localStorage.key(i);
+                        const v = localStorage.getItem(k) || '';
+                        if (v.length > 4000) continue;
+                        if (/library|preferredKey|baseKey|activeKey/i.test(k)
+                            || /\\/library\\//.test(v) || /preferredKey/.test(v)) {
+                            out[k] = v;
+                        }
+                    }
+                } catch (e) {}
+                return out;
+            }"""
+        )
+    except Exception:
+        dump = None
+    return library_key_from_storage_dump(dump)
 
 
 def classify_search_readiness(spinner_visible=False, has_results_container=False,
@@ -1165,25 +1438,15 @@ def wait_for_search_results(page, timeout_ms=None):
 
 
 def discover_library_key(page):
-    """Best-effort library slug from the current URL and search links. LIVE TEST."""
-    global _cached_library_key
-    hrefs = []
+    """Library slug from the signed-in page, else the key resolved at startup."""
+    key = ''
     try:
-        anchors = page.locator('a[href*="/search/"]')
-        count = min(anchors.count(), 40)
-        for index in range(count):
-            hrefs.append(anchors.nth(index).get_attribute('href') or '')
+        key = detect_library_key_from_page(page) or ''
     except Exception:
-        pass
-    url = ''
-    try:
-        url = page.url or ''
-    except Exception:
-        url = ''
-    key = library_key_from_locations(url, hrefs)
+        key = ''
     if key:
-        _cached_library_key = key
-    return _cached_library_key
+        set_cached_library_key(key)
+    return current_library_key()
 
 
 def _tile_format(tile):
@@ -1318,13 +1581,20 @@ def open_libby_search(page, query=None, library_key=None):
     Falls back to the shelf, then the search field, when the URL does not settle.
     """
     key = library_key if library_key is not None else discover_library_key(page)
+    key = (key or '').strip()
+    if query and not key:
+        print(
+            'Libby library key is missing, so this search URL was not opened. '
+            'Set LIBBY_LIBRARY_KEY to the slug in https://libbyapp.com/library/<key>.'
+        )
+        return False
     if query:
         url = build_libby_search_url(query, library_key=key, audiobook_only=True)
         print(f"Opening Libby search: {url}")
         try:
             page.goto(url, wait_until='domcontentloaded', timeout=PLAYWRIGHT_TIMEOUT_MS)
         except Exception as e:
-            print(f"  Search URL did not load ({e}).")
+            print(f"  Search URL did not load ({e}). Falling back to the shelf search field.")
         else:
             try:
                 page.wait_for_load_state('networkidle', timeout=PLAYWRIGHT_TIMEOUT_MS)
@@ -1333,21 +1603,13 @@ def open_libby_search(page, query=None, library_key=None):
             time.sleep(1)
             save_debug_screenshot(page, "search_opened.png")
             return True
-    print("Opening Libby search...")
+    print("Opening Libby search from the shelf...")
     # A results page often has no search field. Go back to the shelf first.
     navigate_to_shelf(page)
     clicked = _click_first_visible_selector(page, LIBBY_SEARCH_OPEN_SELECTORS)
     if not clicked:
-        print("  Search button not found. LIVE TEST: opening https://libbyapp.com/search.")
-        try:
-            page.goto(
-                'https://libbyapp.com/search',
-                wait_until='domcontentloaded',
-                timeout=PLAYWRIGHT_TIMEOUT_MS,
-            )
-        except Exception as e:
-            print(f"  Could not open Libby search: {e}")
-            return False
+        print("  Search button not found, and there is no library key for a search URL.")
+        return False
     try:
         page.wait_for_load_state('networkidle', timeout=PLAYWRIGHT_TIMEOUT_MS)
     except PlaywrightTimeoutError:
@@ -1571,6 +1833,17 @@ def place_audiobook_hold(page, title, author=''):
     LIBBY_*_SELECTORS constants above.
     """
     print(f"Placing an audiobook hold for '{title}'" + (f" by {author}" if author else "") + "...")
+    library_key = current_library_key()
+    if library_key:
+        kind, _detail = thunder_audiobook_verdict(library_key, title, author)
+        if kind == 'not_owned':
+            print(f"  OverDrive says '{library_key}' does not own an audiobook of '{title}'.")
+            return hold_result(
+                HOLD_NOT_OWNED, title, author,
+                'thunder: library does not own this audiobook',
+            )
+        if kind in ('available', 'hold'):
+            print(f"  OverDrive catalog: audiobook is {kind}. Libby will borrow or place the hold.")
     chosen, status = _search_and_open_audiobook(page, title, author)
     if status != 'match':
         detail = {

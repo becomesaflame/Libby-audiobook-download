@@ -582,6 +582,55 @@ def _sync_one_book(page, title, author, state, state_path, summary,
     summary['failed'] += 1
 
 
+def _remember_library_key(state_path, key):
+    if not state_path or not key:
+        return
+    state = load_sync_state(state_path)
+    state['libby_library_key'] = key
+    save_sync_state(state, state_path)
+
+
+def ensure_library_key(config, page=None, state_path=None, get=None):
+    """Resolve the Libby library slug once, before any title is searched.
+
+    Order: LIBBY_LIBRARY_KEY, the signed-in page (URL, links, localStorage),
+    the key cached in the sync state file, then OverDrive's public library
+    lookup for config LIBRARY. The resolved key is cached in the state file.
+    """
+    config_key = str((config or {}).get('LIBBY_LIBRARY_KEY') or '').strip()
+    if config_key:
+        ld.set_cached_library_key(config_key)
+        return config_key
+    detected = ''
+    if page is not None and hasattr(page, 'locator'):
+        try:
+            detected = ld.detect_library_key_from_page(page) or ''
+        except Exception as exc:
+            print(f"Could not read a library key from the signed-in Libby page: {exc}")
+    if detected:
+        _remember_library_key(state_path, detected)
+        ld.set_cached_library_key(detected)
+        return detected
+    state = load_sync_state(state_path) if state_path else {}
+    cached = str((state or {}).get('libby_library_key') or '').strip()
+    if cached:
+        ld.set_cached_library_key(cached)
+        return cached
+    name = str((config or {}).get('LIBRARY') or '').strip()
+    found = ld.lookup_library_key(name, get=get) if name else ''
+    if found:
+        _remember_library_key(state_path, found)
+        ld.set_cached_library_key(found)
+        return found
+    raise ld.LibraryKeyError(
+        'Libby library key was not found, so catalog search did not start.\n'
+        'Set LIBBY_LIBRARY_KEY in libby_config.json to the slug in '
+        'https://libbyapp.com/library/<key>.\n'
+        'The signed-in page had no key, the sync state had none cached, and '
+        f'OverDrive lookup for LIBRARY={name!r} did not return a match.'
+    )
+
+
 def adopt_runtime_config(config=None):
     """Use one config dict for --sync, including when the script is ``__main__``.
 
@@ -614,6 +663,12 @@ def sync_goodreads_to_libby(page, state_path=None, recheck_days=DEFAULT_RECHECK_
 
     active = adopt_runtime_config(config)
     state_path = state_path or SYNC_STATE_FILE
+    try:
+        key = ensure_library_key(active, page=page, state_path=state_path)
+    except ld.LibraryKeyError as exc:
+        print(exc)
+        return 2
+    print(f"Libby library key: {key}")
     try:
         shelf = fetch_want_to_read(active)
     except GoodreadsFeedError as exc:

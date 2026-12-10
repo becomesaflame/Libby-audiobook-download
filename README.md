@@ -80,7 +80,7 @@ Before running the script, ensure you have the following installed:
     ```
 
 2.  **First Run Configuration**:
-    * The first time you run the script, it will prompt you for your `LIBRARY_CARD_NUMBER`, `LIBBY_PASSWORD` (PIN), `LIBRARY` name (e.g., "Boston Public Library"), and `DOWNLOAD_DIRECTORY`.
+    * The first time you run the script, it will prompt you for your `LIBRARY_CARD_NUMBER`, `LIBBY_PASSWORD` (PIN), `LIBRARY` name (e.g., "Example Public Library"), and `DOWNLOAD_DIRECTORY`.
     * It will also dynamically fetch and list options for "Where do you use your library card?" and ask you to select one by number.
     * This information will be saved to `libby_config.json` in the same directory as the script. **Do not share this file.**
 
@@ -154,8 +154,11 @@ With no flags the script is unchanged: it signs in and asks which shelf audioboo
 ```json
 "GOODREADS_USER_ID": "12345678",
 "GOODREADS_SHELF": "to-read",
-"GOODREADS_METHOD": "widget"
+"GOODREADS_METHOD": "widget",
+"LIBBY_LIBRARY_KEY": "your-library-key"
 ```
+
+`LIBBY_LIBRARY_KEY` is optional. It is the slug in `https://libbyapp.com/library/<key>`. When it is set, every catalog search uses `/search/<key>/search/query-<text>/format-audiobook/page-1`. When it is omitted, `--sync` reads the signed-in Libby URL and localStorage, then `libby_library_key` in `libby_sync_state.json`, then OverDrive (`https://thunder.api.overdrive.com/v2/libraries/<candidate>`, which returns `preferredKey`). If no key turns up, `--sync` stops once and does not search each title. A search URL is never built without a key. Before the Libby UI, that same API can tell whether the audiobook is owned and available; borrowing and holds still happen in Libby.
 
 Then, for each Want to Read title, with no prompt and no confirm flag:
 

@@ -1,6 +1,7 @@
 """Fixes from the first live --sync run. No browser."""
 import os
 import sys
+import tempfile
 import types
 import unittest
 from unittest.mock import patch
@@ -135,6 +136,7 @@ class TestSyncConfigIdentity(unittest.TestCase):
             'GOODREADS_SHELF': 'to-read',
             'GOODREADS_METHOD': 'widget',
             'DOWNLOAD_DIRECTORY': '/mnt/nephila/audiobooks',
+            'LIBBY_LIBRARY_KEY': 'bpl',
         }
         try:
             with patch('goodreads_shelf.fetch_want_to_read', fake_fetch):
@@ -192,12 +194,10 @@ class TestSearchUrl(unittest.TestCase):
             'https://libbyapp.com/search/ottawa/search/query-The%20Hobbit/format-audiobook/page-1',
         )
 
-    def test_without_a_library_slug(self):
-        url = build_libby_search_url('Dune', '')
-        self.assertEqual(
-            url,
-            'https://libbyapp.com/search/query-Dune/format-audiobook/page-1',
-        )
+    def test_refuses_a_url_without_a_library_key(self):
+        from libby_download import LibraryKeyError
+        with self.assertRaises(LibraryKeyError):
+            build_libby_search_url('Dune', '')
 
     def test_library_key_from_search_url(self):
         key = library_key_from_locations(
@@ -208,6 +208,143 @@ class TestSearchUrl(unittest.TestCase):
     def test_library_key_from_shelf_link(self):
         key = library_key_from_locations('', ['https://libbyapp.com/brooklyn/shelf'])
         self.assertEqual(key, 'brooklyn')
+
+    def test_library_key_from_library_path(self):
+        key = library_key_from_locations('https://libbyapp.com/library/bpl')
+        self.assertEqual(key, 'bpl')
+
+
+class TestLibraryKeyLookup(unittest.TestCase):
+    def test_config_key_wins(self):
+        import libby_sync
+        key = libby_sync.ensure_library_key(
+            {'LIBBY_LIBRARY_KEY': 'bpl', 'LIBRARY': 'Somewhere Else'},
+            page=None,
+            state_path=None,
+            get=lambda url: (_ for _ in ()).throw(AssertionError(url)),
+        )
+        self.assertEqual(key, 'bpl')
+
+    def test_page_library_path(self):
+        from libby_download import library_key_from_storage_dump
+        dump = {'session': 'https://libbyapp.com/library/bpl/shelf'}
+        self.assertEqual(library_key_from_storage_dump(dump), 'bpl')
+        self.assertEqual(
+            library_key_from_storage_dump({'preferredKey': 'bpl'}),
+            'bpl',
+        )
+
+    def test_overdrive_alias_returns_preferred_key(self):
+        from libby_download import lookup_library_key
+
+        def get(url):
+            if url.endswith('/libraries/epl'):
+                return 200, {
+                    'preferredKey': 'exlib',
+                    'id': 'exlib',
+                    'name': 'Example Public Library',
+                }
+            if '/libraries?' in url:
+                return 200, {'items': []}
+            return 404, None
+
+        self.assertEqual(lookup_library_key('Example Public Library', get=get), 'exlib')
+
+    def test_missing_key_fails_once(self):
+        import libby_sync
+        from libby_download import LibraryKeyError
+        with self.assertRaises(LibraryKeyError) as caught:
+            libby_sync.ensure_library_key(
+                {'LIBRARY': 'Not A Real Library ZZ'},
+                page=None,
+                state_path=None,
+                get=lambda url: (404, None),
+            )
+        self.assertIn('LIBBY_LIBRARY_KEY', str(caught.exception))
+
+    def test_cached_state_key_is_reused(self):
+        import libby_sync
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, 'state.json')
+            libby_sync.save_sync_state({'version': 1, 'libby_library_key': 'bpl'}, path)
+            key = libby_sync.ensure_library_key(
+                {'LIBRARY': 'Example Public Library'},
+                page=None,
+                state_path=path,
+                get=lambda url: (_ for _ in ()).throw(AssertionError('should use cache')),
+            )
+        self.assertEqual(key, 'bpl')
+
+    def test_api_hit_is_cached(self):
+        import libby_sync
+        from libby_download import lookup_library_key
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, 'state.json')
+
+            def get(url):
+                if url.endswith('/libraries/epl') or url.endswith('/libraries/exlib'):
+                    return 200, {'preferredKey': 'exlib', 'name': 'Example Public Library'}
+                return 200, {'items': []}
+
+            key = libby_sync.ensure_library_key(
+                {'LIBRARY': 'Example Public Library'},
+                page=None,
+                state_path=path,
+                get=get,
+            )
+            saved = libby_sync.load_sync_state(path)
+        self.assertEqual(key, 'exlib')
+        self.assertEqual(saved['libby_library_key'], 'exlib')
+        self.assertEqual(lookup_library_key('exlib', get=get), 'exlib')
+
+
+class TestThunderVerdict(unittest.TestCase):
+    def test_owned_and_available(self):
+        from libby_download import classify_thunder_media
+        items = [{
+            'title': 'The Hobbit',
+            'firstCreatorName': 'J.R.R. Tolkien',
+            'type': {'id': 'audiobook'},
+            'isOwned': True,
+            'isAvailable': True,
+            'availableCopies': 1,
+        }]
+        self.assertEqual(classify_thunder_media(items, 'The Hobbit', 'J.R.R. Tolkien'), 'available')
+
+    def test_owned_but_checked_out_is_a_hold(self):
+        from libby_download import classify_thunder_media
+        items = [{
+            'title': 'The Hobbit',
+            'firstCreatorName': 'J.R.R. Tolkien',
+            'type': {'id': 'audiobook'},
+            'isOwned': True,
+            'isAvailable': False,
+            'availableCopies': 0,
+            'isHoldable': True,
+        }]
+        self.assertEqual(classify_thunder_media(items, 'The Hobbit', 'Tolkien'), 'hold')
+
+    def test_not_owned(self):
+        from libby_download import classify_thunder_media
+        items = [{
+            'title': 'Dune',
+            'firstCreatorName': 'Frank Herbert',
+            'type': {'id': 'audiobook'},
+            'isOwned': False,
+            'isAvailable': False,
+        }]
+        self.assertEqual(classify_thunder_media(items, 'Dune', 'Frank Herbert'), 'not_owned')
+
+    def test_unrelated_hits_are_unknown(self):
+        from libby_download import classify_thunder_media
+        items = [{
+            'title': 'Something Else',
+            'firstCreatorName': 'Other Person',
+            'type': {'id': 'audiobook'},
+            'isOwned': True,
+            'isAvailable': True,
+        }]
+        self.assertEqual(classify_thunder_media(items, 'Dune', 'Frank Herbert'), 'unknown')
 
 
 class TestDebugScreenshots(unittest.TestCase):
