@@ -421,11 +421,67 @@ def fill_gap_with_15s_skips(page, player_frame, landed_part, lo_px=None, skip_bu
             print(f"  Gap recovery: {skip_clicks}/{skip_budget} skips so far, next still-missing part is {next_expected_part()} (filling up to {landed_part - 1})")
 
 # --- Configuration Management Functions ---
-def load_config(interactive=True):
+def default_download_directory():
+    """Historical default: ./Libby_Audiobook_Downloads next to the working directory."""
+    return os.path.join(os.getcwd(), 'Libby_Audiobook_Downloads')
+
+
+def resolve_audiobooks_root(config=None, cli_override=None):
+    """Where audiobook folders are written.
+
+    Precedence: ``--audiobooks-root``, then ``LIBBY_AUDIOBOOKS_ROOT``, then
+    ``LIBBY_DOWNLOAD_DIRECTORY``, then config ``AUDIOBOOKS_ROOT``, then config
+    ``DOWNLOAD_DIRECTORY``, then the historical default. Returns ``(path, source)``.
+    """
+    config = config or {}
+    if cli_override and str(cli_override).strip():
+        return str(cli_override).strip(), 'cli'
+    for env_name in ('LIBBY_AUDIOBOOKS_ROOT', 'LIBBY_DOWNLOAD_DIRECTORY'):
+        value = os.environ.get(env_name, '').strip()
+        if value:
+            return value, 'env:' + env_name
+    for key in ('AUDIOBOOKS_ROOT', 'DOWNLOAD_DIRECTORY'):
+        value = config.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip(), 'config:' + key
+    return default_download_directory(), 'default'
+
+
+def _apply_audiobooks_root(config, interactive, cli_override=None):
+    """Set config['DOWNLOAD_DIRECTORY'] to the runtime audiobooks root.
+
+    A CLI or env override is not written back over the saved DOWNLOAD_DIRECTORY.
+    When nothing is configured and this is interactive, the historical prompt
+    still runs. When nothing is configured and this is not interactive, the
+    historical default is used in memory only.
+    """
+    saved = config.get('DOWNLOAD_DIRECTORY')
+    saved = saved.strip() if isinstance(saved, str) else ''
+    path, source = resolve_audiobooks_root(config, cli_override=cli_override)
+    if source == 'default' and interactive:
+        typed = input(f"Enter download directory (default: {path}): ") or path
+        config['DOWNLOAD_DIRECTORY'] = typed
+        save_config(config)
+        path = typed
+        source = 'config:DOWNLOAD_DIRECTORY'
+        saved = typed
+    elif source != 'default' and source != 'config:DOWNLOAD_DIRECTORY':
+        print(f"Audiobooks root ({source}): {path}")
+    config['_SAVED_DOWNLOAD_DIRECTORY'] = saved
+    config['_AUDIOBOOKS_ROOT_SOURCE'] = source
+    config['DOWNLOAD_DIRECTORY'] = path
+    if source != 'default' and path and not os.path.exists(path):
+        os.makedirs(path)
+        print(f"Created download directory: {path}")
+    return config
+
+
+def load_config(interactive=True, cli_audiobooks_root=None):
     """Loads configuration from a JSON file, or prompts user if not found/incomplete.
 
     Sync mode passes interactive=False so a cron run never blocks on input().
-    Missing fields stay missing and the caller reports them.
+    Missing card fields stay missing and the caller reports them. The audiobooks
+    root falls back to ./Libby_Audiobook_Downloads when no directory is configured.
     """
     config = {}
     if os.path.exists(CONFIG_FILE):
@@ -445,9 +501,11 @@ def load_config(interactive=True):
         else:
             print(f"Configuration file {CONFIG_FILE} not found.")
 
-    # Check for required fields and prompt if missing
-    # LIBRARY_CARD_USAGE_OPTION_INDEX and LIBRARY_SEARCH_RESULT_INDEX are handled dynamically in run()
-    required_fields = ['LIBRARY_CARD_NUMBER', 'LIBBY_PASSWORD', 'LIBRARY', 'DOWNLOAD_DIRECTORY']
+    # Check for required fields and prompt if missing.
+    # LIBRARY_CARD_USAGE_OPTION_INDEX and LIBRARY_SEARCH_RESULT_INDEX are handled dynamically in run().
+    # The download directory is resolved separately so a CLI/env/AUDIOBOOKS_ROOT
+    # override does not get prompted away.
+    required_fields = ['LIBRARY_CARD_NUMBER', 'LIBBY_PASSWORD', 'LIBRARY']
     for field in required_fields:
         if field not in config or not config[field]:
             if not interactive:
@@ -458,23 +516,31 @@ def load_config(interactive=True):
                 config[field] = input(f"Please enter your {field.replace('_', ' ')} (PIN): ")
             elif field == 'LIBRARY':
                 config[field] = input(f"Please enter your {field.replace('_', ' ')} (e.g., [REDACTED]): ")
-            elif field == 'DOWNLOAD_DIRECTORY':
-                default_dir = os.path.join(os.getcwd(), "Libby_Audiobook_Downloads")
-                config[field] = input(f"Enter download directory (default: {default_dir}): ") or default_dir
             save_config(config) # Save after each new input
 
-    # Ensure DOWNLOAD_DIRECTORY exists when we actually have one.
-    download_dir = config.get('DOWNLOAD_DIRECTORY')
-    if download_dir and not os.path.exists(download_dir):
-        os.makedirs(download_dir)
-        print(f"Created download directory: {download_dir}")
-
-    return config
+    return _apply_audiobooks_root(config, interactive, cli_override=cli_audiobooks_root)
 
 def save_config(config_data):
-    """Saves configuration to a JSON file."""
+    """Saves configuration to a JSON file.
+
+    Runtime-only keys (names starting with ``_``) are omitted. A CLI or
+    environment override, or ``AUDIOBOOKS_ROOT``, does not replace a saved
+    ``DOWNLOAD_DIRECTORY``.
+    """
+    to_save = {}
+    for key, value in config_data.items():
+        if str(key).startswith('_'):
+            continue
+        to_save[key] = value
+    source = config_data.get('_AUDIOBOOKS_ROOT_SOURCE') or ''
+    if source == 'cli' or str(source).startswith('env:') or source == 'config:AUDIOBOOKS_ROOT':
+        saved = config_data.get('_SAVED_DOWNLOAD_DIRECTORY') or ''
+        if saved:
+            to_save['DOWNLOAD_DIRECTORY'] = saved
+        else:
+            to_save.pop('DOWNLOAD_DIRECTORY', None)
     with open(CONFIG_FILE, 'w') as f:
-        json.dump(config_data, f, indent=4)
+        json.dump(to_save, f, indent=4)
     print(f"Saved configuration to {CONFIG_FILE}.")
 
 def collect_shelf_titles(page, format_class):
@@ -2755,17 +2821,18 @@ def download_playing_audiobook(page, book_download_dir, title_metadata, selected
     return part_count
 
 
-def run(sync=False, recheck_days=30):
+def run(sync=False, audiobooks_root=None, recheck_days=30):
     """Main function to execute the automation script.
 
     sync=True polls Goodreads and does not prompt. The interactive shelf
-    menu runs when sync is false. recheck_days is how long to wait before
-    searching again for a title the library does not carry.
+    menu runs when sync is false. audiobooks_root overrides the output folder
+    for this process (see resolve_audiobooks_root). recheck_days is how long
+    to wait before searching again for a title the library does not carry.
     """
     global config # Declare that we are using the global config variable
 
     # Load configuration at the start
-    config = load_config(interactive=not sync)
+    config = load_config(interactive=not sync, cli_audiobooks_root=audiobooks_root)
     if sync:
         from libby_sync import sync_config_problems
         problems = sync_config_problems(config)
@@ -2774,6 +2841,11 @@ def run(sync=False, recheck_days=30):
             for problem in problems:
                 print(f"  - {problem}")
             return 2
+
+    download_dir = config.get('DOWNLOAD_DIRECTORY')
+    if download_dir and not os.path.exists(download_dir):
+        os.makedirs(download_dir)
+        print(f"Created download directory: {download_dir}")
 
     # Playwright Browser Settings - now uses HEADLESS_MODE from config
     HEADLESS_MODE = False # Keep this as False for debugging, can be moved to config later if desired
@@ -3464,6 +3536,16 @@ def main(argv=None):
             'not delayed.'
         ),
     )
+    parser.add_argument(
+        '--audiobooks-root',
+        default=None,
+        help=(
+            'Folder for Libation-style audiobook downloads. Overrides '
+            'LIBBY_AUDIOBOOKS_ROOT, LIBBY_DOWNLOAD_DIRECTORY, AUDIOBOOKS_ROOT, '
+            'and DOWNLOAD_DIRECTORY for this run. Unset keeps the configured '
+            'directory, or ./Libby_Audiobook_Downloads when that is unset too.'
+        ),
+    )
     args = parser.parse_args(argv)
     if args.list_goodreads and args.sync:
         print('Pass either --list-goodreads or --sync, not both.')
@@ -3477,9 +3559,9 @@ def main(argv=None):
         except ValueError as exc:
             print(exc)
             return 2
-        code = run(sync=True, recheck_days=recheck_days)
+        code = run(sync=True, audiobooks_root=args.audiobooks_root, recheck_days=recheck_days)
         return code if isinstance(code, int) else 1
-    run()
+    run(audiobooks_root=args.audiobooks_root)
     return 0
 
 

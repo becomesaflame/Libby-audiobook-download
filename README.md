@@ -182,6 +182,27 @@ ExecStart=/path/to/python libby_download.py --sync
 
 Search, hold, borrow-from-the-title-page, and return selectors are still marked `LIVE TEST`. The decision logic, part-file check, and state file are covered by unit tests.
 
+## Audiobooks root
+
+Part files are written under a Libation-style folder inside one root directory. Precedence:
+
+1. `--audiobooks-root`
+2. `LIBBY_AUDIOBOOKS_ROOT`
+3. `LIBBY_DOWNLOAD_DIRECTORY`
+4. `AUDIOBOOKS_ROOT` in `libby_config.json`
+5. `DOWNLOAD_DIRECTORY` in `libby_config.json`
+6. `./Libby_Audiobook_Downloads` when none of those are set (the same default as before)
+
+```json
+"AUDIOBOOKS_ROOT": "/mnt/nephila/audiobooks"
+```
+
+```bash
+python libby_download.py --sync --audiobooks-root /mnt/nephila/audiobooks
+```
+
+`/mnt/nephila/audiobooks` is an example of the ShareSync-synced audiobooks share once it is mounted on the machine that runs the script. The script only writes files there. A CLI or environment override is not written back over a saved `DOWNLOAD_DIRECTORY`.
+
 ## Troubleshooting & Debugging
 
 * **`HEADLESS_MODE = False`**: In the `libby_download.py` script, set `HEADLESS_MODE = False` at the top of the file. This will make Playwright launch a visible browser window, allowing you to observe the automation steps and identify where issues might occur.
