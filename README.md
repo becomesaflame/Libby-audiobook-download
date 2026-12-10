@@ -135,6 +135,12 @@ Exit codes for that command: `0` the profile count was met, `2` config missing o
 
 There is no separate command for this yet; the sync flow calls it. The search box, audiobook filter, and Place Hold / Borrow controls are marked `LIVE TEST` in `libby_download.py`. They follow the same tile and `button.circ-confirm-button` patterns as shelf borrows, and still need a pass against a signed-in Libby session.
 
+## Returning a loan
+
+`return_audiobook_loan(page, title, author)` goes shelf → the matching audiobook loan → Return → the same confirm button borrow uses. It returns true when Libby says the title was returned or the loan tile is gone. Two loans that both match are left alone.
+
+The Return link and the overflow menu that sometimes hides it are marked `LIVE TEST`.
+
 ## Troubleshooting & Debugging
 
 * **`HEADLESS_MODE = False`**: In the `libby_download.py` script, set `HEADLESS_MODE = False` at the top of the file. This will make Playwright launch a visible browser window, allowing you to observe the automation steps and identify where issues might occur.

@@ -1203,6 +1203,117 @@ def place_audiobook_hold(page, title, author=''):
     return hold_result(HOLD_FAILED, matched_title, matched_author, 'Hold confirmation timed out.')
 
 
+# LIVE TEST: Return on a loan tile or title page, and the overflow menu that
+# sometimes hides it. Confirmation is button.circ-confirm-button, same as borrow.
+LIBBY_RETURN_SELECTORS = (
+    'a[href*="/return"]',  # LIVE TEST — parallel to /borrow and /hold
+    'button:has-text("Return Title")',  # LIVE TEST
+    'a:has-text("Return Title")',  # LIVE TEST
+    'button:has-text("Return to Library")',  # LIVE TEST
+    'a:has-text("Return to Library")',  # LIVE TEST
+    'button:has-text("Return")',  # LIVE TEST
+    'a:has-text("Return")',  # LIVE TEST
+)
+LIBBY_LOAN_MENU_SELECTORS = (
+    'button[aria-label*="More"]',  # LIVE TEST
+    'button[aria-label*="Options"]',  # LIVE TEST
+    'button.title-tile-overflow',  # LIVE TEST
+)
+
+
+def _loan_entries(page):
+    titles, authors = collect_shelf_audiobook_loans(page)
+    return [
+        {'title': title, 'author': author, 'index': index}
+        for index, (title, author) in enumerate(zip(titles, authors))
+    ]
+
+
+def return_audiobook_loan(page, title, author=''):
+    """Return one checked-out audiobook from the shelf.
+
+    Shelf, then the matching loan, then Return and the circ confirm button.
+    Returns True when Libby says the title was returned or the loan tile is
+    gone. More than one match is left untouched.
+
+    LIVE TEST: Return link and the loan overflow menu. See LIBBY_RETURN_SELECTORS.
+    """
+    print(f"Returning audiobook loan '{title}'" + (f" by {author}" if author else "") + "...")
+    if not navigate_to_shelf(page):
+        return False
+    matches = matching_entries(_loan_entries(page), title, author)
+    if not matches:
+        print(f"  No borrowed audiobook matching '{title}' to return.")
+        return False
+    if len(matches) > 1:
+        print(f"  {len(matches)} loans match '{title}'. Not returning one at random.")
+        for row in matches:
+            print(f"    - {row.get('title')} — {row.get('author')}")
+        return False
+
+    match = matches[0]
+    tile = audiobook_loan_tiles(page).nth(match['index'])
+    matched_title = match.get('title') or title
+    matched_author = match.get('author') or author
+
+    clicked = _click_first_visible_selector(tile, LIBBY_RETURN_SELECTORS)
+    if not clicked and _click_first_visible_selector(tile, LIBBY_LOAN_MENU_SELECTORS):
+        time.sleep(1)
+        clicked = _click_first_visible_selector(page, LIBBY_RETURN_SELECTORS)
+    if not clicked:
+        print(f"  Opening '{matched_title}' to find Return...")
+        try:
+            link = tile.locator('a.title-tile-action')
+            if link.count():
+                link.first.click(timeout=PLAYWRIGHT_TIMEOUT_MS)
+            else:
+                tile.click(timeout=PLAYWRIGHT_TIMEOUT_MS)
+        except Exception as e:
+            print(f"  Could not open the loan tile: {e}")
+            save_snapshot(page, "return_open_failed")
+            return False
+        try:
+            page.wait_for_load_state('networkidle', timeout=PLAYWRIGHT_TIMEOUT_MS)
+        except PlaywrightTimeoutError:
+            pass
+        time.sleep(2)
+        save_snapshot(page, "loan_title_for_return")
+        clicked = _click_first_visible_selector(page, LIBBY_RETURN_SELECTORS)
+    if not clicked:
+        print(f"  LIVE TEST: no Return control for '{matched_title}'.")
+        save_snapshot(page, "return_control_missing")
+        return False
+
+    try:
+        page.wait_for_load_state('networkidle', timeout=PLAYWRIGHT_TIMEOUT_MS)
+    except PlaywrightTimeoutError:
+        pass
+    time.sleep(2)
+    save_snapshot(page, "after_return_click")
+    _confirm_circ_action(page, 'return')
+    save_snapshot(page, "after_return_confirm")
+
+    wait_sec = min(30, PLAYWRIGHT_TIMEOUT_MS / 1000.0)
+    deadline = time.time() + wait_sec
+    while time.time() < deadline:
+        labels, body = collect_title_action_labels(page)
+        if return_success_text(labels, body):
+            print(f"Returned '{matched_title}'.")
+            return True
+        time.sleep(0.5)
+
+    if not navigate_to_shelf(page):
+        print(f"  Could not re-open the shelf to confirm '{matched_title}' was returned.")
+        return False
+    still = matching_entries(_loan_entries(page), matched_title, matched_author)
+    if still:
+        print(f"  '{matched_title}' is still on the loans shelf.")
+        save_snapshot(page, "return_still_loaned")
+        return False
+    print(f"Returned '{matched_title}' (loan tile is gone).")
+    return True
+
+
 def prompt_borrow_hold(page, preferred_title=''):
     """Text menu: borrow a hold from the shelf, or leave the browser open for a manual tap.
 
@@ -1525,6 +1636,24 @@ def hold_is_ready(status_text):
     if 'available now' in text:
         return True
     return False
+
+
+def return_success_text(labels, body_text=''):
+    """True when visible copy says the loan was returned.
+
+    The word "Return" on the button itself does not count. "Returned" does.
+    """
+    combined = ' '.join(
+        [normalize_text(body_text).lower()]
+        + [normalize_text(label).lower() for label in (labels or [])]
+    )
+    if re.search(r'\breturned\b', combined):
+        return True
+    phrases = (
+        'return complete',
+        'thanks for returning',
+    )
+    return any(phrase in combined for phrase in phrases)
 
 
 def explain_missing_audiobook(page, requested_title):
