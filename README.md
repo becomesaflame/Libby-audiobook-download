@@ -168,6 +168,8 @@ Then, for each Want to Read title, with no prompt and no confirm flag:
 
 A short download is left checked out so the next run can retry. If the files verify but the return fails, the next run only retries the return. A not-carried title is not skipped forever: after the recheck interval it is searched again. There is no dry-run and no "ask before borrowing" switch. Libby's own Borrow / Place Hold confirm button is still clicked, because that is how the site completes the action.
 
+An empty shelf (no loans and no holds) is a normal shelf, not an error. Search, borrow, and hold do not require a shelf tile to exist. The library card is logged as its last 4 digits only. The log line for the PIN is `PIN: set`.
+
 State is `libby_sync_state.json` next to the script (gitignored). It is rewritten after each title, so a killed run can be started again. Exit codes: `0` every title was handled, `1` one or more titles failed or Libby sign-in did not finish, `2` config is incomplete, `3` Goodreads could not be read.
 
 The browser stays visible (`headless` is still false). Cron or systemd has to run inside a graphical session that can open Chrome, for example a user service on a logged-in desktop:

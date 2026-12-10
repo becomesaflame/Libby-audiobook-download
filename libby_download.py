@@ -10,6 +10,28 @@ import threading # Import threading for the lock
 from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeoutError
 from playwright_stealth import Stealth # Import the stealth library
 
+
+def share_entrypoint_module(entrypoint=None):
+    """Publish the running script as ``libby_download`` so config is not split.
+
+    ``python libby_download.py`` executes this file as ``__main__``. A later
+    ``import libby_download`` (from libby_sync) would otherwise load a second
+    module whose ``config`` global is still empty. Returns the module that
+    should own ``config``.
+    """
+    entry = entrypoint if entrypoint is not None else sys.modules.get('__main__')
+    if entry is None:
+        return sys.modules.get('libby_download')
+    main_file = getattr(entry, '__file__', None) or ''
+    if os.path.basename(os.path.realpath(main_file)) != 'libby_download.py':
+        return sys.modules.get('libby_download') or entry
+    sys.modules['libby_download'] = entry
+    return entry
+
+
+if __name__ == '__main__':
+    share_entrypoint_module()
+
 # --- Configuration File Path ---
 CONFIG_FILE = 'libby_config.json'
 RUN_LOG_FILE = 'libby_run.log'
@@ -128,8 +150,106 @@ def close_audiobook_player(page):
         return False
 
 
+def mask_card_number(card):
+    """Last 4 characters only. The rest of the card number is never logged."""
+    raw = re.sub(r'\s+', '', str(card or ''))
+    if len(raw) < 4:
+        return '****'
+    return '****' + raw[-4:]
+
+
+def format_card_entry_log(card):
+    return f"Entering library card number: {mask_card_number(card)}"
+
+
+def format_pin_entry_log():
+    """Do not reveal the PIN or how long it is."""
+    return "PIN: set"
+
+
+def shelf_is_ready_from_signals(tile_count=0, has_tile_list=False, visible_text=''):
+    """True when the shelf UI is up, including a shelf with zero loans and holds.
+
+    A tile is sufficient but not required. The list container, a Loans/Holds
+    count (including 0), or an empty-state phrase also counts.
+    """
+    try:
+        if int(tile_count or 0) > 0:
+            return True
+    except (TypeError, ValueError):
+        pass
+    if has_tile_list:
+        return True
+    text = re.sub(r'\s+', ' ', str(visible_text or '')).strip()
+    if not text:
+        return False
+    if re.search(r'\bLoans\s+\d+\b', text, re.I):
+        return True
+    if re.search(r'\bHolds\s+\d+\b', text, re.I):
+        return True
+    lowered = text.lower()
+    for phrase in (
+        'your shelf is empty',
+        'shelf is empty',
+        'no loans',
+        'no holds',
+        'nothing on your shelf',
+    ):
+        if phrase in lowered:
+            return True
+    return False
+
+
+def _locator_is_visible(page, selector):
+    try:
+        loc = page.locator(selector)
+        if loc.count() == 0:
+            return False
+        return bool(loc.first.is_visible())
+    except Exception:
+        return False
+
+
+def read_shelf_signals(page):
+    """Read shelf-ready signals from the live page. Does not require a tile."""
+    has_tile_list = _locator_is_visible(page, '.title-list-tiles')
+    tile_count = 0
+    try:
+        if has_tile_list:
+            tile_count = page.locator('.title-list-tiles .title-tile').count()
+    except Exception:
+        tile_count = 0
+    if shelf_is_ready_from_signals(tile_count=tile_count, has_tile_list=has_tile_list):
+        return True
+    # Container missing: an empty shelf can be only a Loans 0 / Holds 0 header.
+    visible = ''
+    try:
+        visible = page.locator('body').inner_text(timeout=1000)
+    except Exception:
+        visible = ''
+    return shelf_is_ready_from_signals(
+        tile_count=tile_count, has_tile_list=has_tile_list, visible_text=visible,
+    )
+
+
+def wait_for_shelf_ready(page, timeout_ms=None):
+    """Wait until the shelf is showing, even when it has no loan or hold tiles."""
+    timeout_ms = PLAYWRIGHT_TIMEOUT_MS if timeout_ms is None else timeout_ms
+    deadline = time.time() + (timeout_ms / 1000.0)
+    while True:
+        if read_shelf_signals(page):
+            return True
+        if time.time() >= deadline:
+            return False
+        time.sleep(0.4)
+
+
 def navigate_to_shelf(page, screenshot_dir=None):
-    """Leave the player if open, then open the shelf tab and wait for loan tiles."""
+    """Leave the player if open, then open the shelf tab.
+
+    An empty shelf (no loans and no holds) is success. Search, borrow, and
+    hold do not wait on shelf tiles; they run after this returns.
+    """
     print("Returning to shelf...")
     try:
         # Footer nav is behind the player iframe and not clickable until Back is pressed.
@@ -143,7 +263,10 @@ def navigate_to_shelf(page, screenshot_dir=None):
         if screenshot_dir:
             screenshot_path = os.path.join(screenshot_dir, "14_on_shelf_page.png")
             page.screenshot(path=screenshot_path)
-        page.wait_for_selector('.title-list-tiles .title-tile', timeout=PLAYWRIGHT_TIMEOUT_MS)
+        if not wait_for_shelf_ready(page):
+            print("Error: Could not return to the shelf.")
+            save_snapshot(page, "shelf_return_failed")
+            return False
         return True
     except PlaywrightTimeoutError:
         print("Error: Could not return to the shelf.")
@@ -2194,7 +2317,8 @@ def fetch_title_metadata(page, tile, fallback_title, fallback_author='', title_i
             except PlaywrightTimeoutError:
                 pass
             time.sleep(2)
-            page.wait_for_selector('.title-list-tiles .title-tile', timeout=PLAYWRIGHT_TIMEOUT_MS)
+            if not wait_for_shelf_ready(page):
+                raise PlaywrightTimeoutError('shelf was not ready after leaving title details')
         except Exception as e:
             print(f"  [metadata] warning: could not return to shelf cleanly: {e}")
 
@@ -3066,7 +3190,7 @@ def run(sync=False, audiobooks_root=None, recheck_days=30):
                 return 1 if sync else None
 
             # Enter library card number
-            print(f"Entering library card number: '{config['LIBRARY_CARD_NUMBER']}' into Card Number field...")
+            print(format_card_entry_log(config['LIBRARY_CARD_NUMBER']))
             try:
                 # Using the provided HTML, the input has id="shibui-form-input-control-0002"
                 # and placeholder="Search…". The ID is the most reliable selector.
@@ -3095,7 +3219,7 @@ def run(sync=False, audiobooks_root=None, recheck_days=30):
                 return 1 if sync else None
 
             # Enter PIN
-            print(f"Entering PIN: *********** into PIN field...")
+            print(format_pin_entry_log())
             try:
                 # Using the provided HTML, the input has id="shibui-form-input-control-0003"
                 # and placeholder="Search…". The ID is the most reliable selector.
@@ -3161,7 +3285,7 @@ def run(sync=False, audiobooks_root=None, recheck_days=30):
 
             if sync:
                 from libby_sync import sync_goodreads_to_libby
-                return sync_goodreads_to_libby(page, recheck_days=recheck_days)
+                return sync_goodreads_to_libby(page, recheck_days=recheck_days, config=config)
 
             base_download_dir = config['DOWNLOAD_DIRECTORY']
             downloaded_this_session = []
@@ -3173,7 +3297,8 @@ def run(sync=False, audiobooks_root=None, recheck_days=30):
                 try:
                     # Only audiobook tiles can be opened in the Libby player. Ebook loans use
                     # "Read With..." and are listed separately so users know why a title is missing.
-                    page.wait_for_selector('.title-list-tiles .title-tile', timeout=PLAYWRIGHT_TIMEOUT_MS)
+                    if not wait_for_shelf_ready(page):
+                        raise PlaywrightTimeoutError('shelf was not ready')
     
                     audiobook_titles, audiobook_authors, tile_indices = collect_available_audiobook_loans(
                         page, downloaded_this_session

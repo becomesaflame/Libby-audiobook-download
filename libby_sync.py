@@ -579,18 +579,40 @@ def _sync_one_book(page, title, author, state, state_path, summary,
     summary['failed'] += 1
 
 
-def sync_goodreads_to_libby(page, state_path=None, recheck_days=DEFAULT_RECHECK_DAYS):
+def adopt_runtime_config(config=None):
+    """Use one config dict for --sync, including when the script is ``__main__``.
+
+    ``python libby_download.py`` loads this file as ``__main__`` and a second
+    time as ``libby_download``. Helpers must read the dict ``run()`` filled,
+    which the caller passes in. That dict is also stored on the entry-point
+    module so download code and ``ld.config`` stay aligned.
+    """
+    global ld
+    module = ld.share_entrypoint_module()
+    ld = module
+    if config is None:
+        return module.config
+    if getattr(module, 'config', None) is not config:
+        module.config = config
+    return config
+
+
+def sync_goodreads_to_libby(page, state_path=None, recheck_days=DEFAULT_RECHECK_DAYS, config=None):
     """Poll Goodreads, place holds, download ready audiobooks, return them.
 
     Safe to rerun. Per-title failures are recorded and the loop continues.
     Returns 0 when every title was handled, 1 when any title failed, 3 when
     Goodreads itself could not be read.
+
+    ``config`` is the dict loaded by the process entry point. Pass it so a
+    second import of libby_download cannot hide GOODREADS_USER_ID.
     """
     from goodreads_shelf import GoodreadsFeedError, fetch_want_to_read
 
+    active = adopt_runtime_config(config)
     state_path = state_path or SYNC_STATE_FILE
     try:
-        shelf = fetch_want_to_read(ld.config)
+        shelf = fetch_want_to_read(active)
     except GoodreadsFeedError as exc:
         print(exc)
         return 3
