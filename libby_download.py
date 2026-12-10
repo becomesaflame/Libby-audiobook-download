@@ -245,17 +245,55 @@ def wait_for_shelf_ready(page, timeout_ms=None):
         time.sleep(0.4)
 
 
-def navigate_to_shelf(page, screenshot_dir=None):
-    """Leave the player if open, then open the shelf tab.
+SHELF_EXIT_LINK_SELECTORS = (
+    'button:text-is("Go To Shelf")',
+    'a:text-is("Go To Shelf")',
+    'button:text-is("Keep Browsing")',
+    'a:text-is("Keep Browsing")',
+)
 
-    An empty shelf (no loans and no holds) is success. Search, borrow, and
-    hold do not wait on shelf tiles; they run after this returns.
+
+def _open_shelf_once(page):
+    """Get to the shelf by whichever route is available. Returns the route used.
+
+    1. The footer Shelf tab, when it is on screen.
+    2. "Go To Shelf" / "Keep Browsing" on a hold or borrow confirmation screen,
+       which has no footer.
+    3. The direct URL, library-scoped when the library key is known.
+    """
+    footer = page.locator('#footer-nav-shelf')
+    try:
+        if footer.count() and footer.first.is_visible():
+            footer.first.click(timeout=min(PLAYWRIGHT_TIMEOUT_MS, 8000))
+            return 'footer'
+    except Exception:
+        pass
+    clicked = _click_first_visible_selector(page, SHELF_EXIT_LINK_SELECTORS)
+    if clicked:
+        return 'exit-link'
+    key = ''
+    try:
+        key = current_library_key() or ''
+    except Exception:
+        key = ''
+    url = f'https://libbyapp.com/shelf/{key}' if key else 'https://libbyapp.com/shelf'
+    print(f"  No Shelf tab on this screen. Opening {url}")
+    page.goto(url, wait_until='domcontentloaded', timeout=PLAYWRIGHT_TIMEOUT_MS)
+    return 'url'
+
+
+def navigate_to_shelf(page, screenshot_dir=None):
+    """Leave the player if open, then open the shelf.
+
+    Works from the shelf, the player, and the footer-less hold / borrow
+    confirmation screens. An empty shelf (no loans and no holds) is success.
+    Search, borrow, and hold do not wait on shelf tiles; they run after this returns.
     """
     print("Returning to shelf...")
     try:
         # Footer nav is behind the player iframe and not clickable until Back is pressed.
         close_audiobook_player(page)
-        page.click('#footer-nav-shelf', timeout=PLAYWRIGHT_TIMEOUT_MS)
+        route = _open_shelf_once(page)
         try:
             page.wait_for_load_state('networkidle', timeout=PLAYWRIGHT_TIMEOUT_MS)
         except PlaywrightTimeoutError:
@@ -263,7 +301,19 @@ def navigate_to_shelf(page, screenshot_dir=None):
         time.sleep(2)
         # Debug shots stay in ./debug even if a caller passes the audiobooks root.
         save_debug_screenshot(page, "14_on_shelf_page.png")
-        if not wait_for_shelf_ready(page):
+        ready = wait_for_shelf_ready(page)
+        if not ready and route != 'url':
+            # The click may have landed on a confirmation screen that is not
+            # the shelf yet. Go straight to the URL once.
+            print("  Shelf not showing after the click. Opening the shelf URL.")
+            key = current_library_key() or ''
+            page.goto(
+                f'https://libbyapp.com/shelf/{key}' if key else 'https://libbyapp.com/shelf',
+                wait_until='domcontentloaded', timeout=PLAYWRIGHT_TIMEOUT_MS,
+            )
+            time.sleep(2)
+            ready = wait_for_shelf_ready(page)
+        if not ready:
             print("Error: Could not return to the shelf.")
             save_snapshot(page, "shelf_return_failed")
             return False
