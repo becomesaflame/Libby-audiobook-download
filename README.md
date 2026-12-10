@@ -12,6 +12,7 @@ This Python script automates the process of logging into Libby (libbyapp.com), n
 * Organizes downloads in Libation-style folders: `{Author fileAs}/{Series}/{#}_{Title}/Part_NN.mp3` when series metadata is available, otherwise `{Author fileAs}/{Title}/`. Colons and other unsafe characters are stripped from folder names for Android MTP compatibility.
 * Downloads the cover image from OverDrive metadata into each book folder as `cover.jpg` (or `.png`/`.webp`).
 * Configuration details (library card, PIN, library name, download directory) are stored securely in a `libby_config.json` file after the first run.
+* Reads a public Goodreads shelf (title and author per book) with no API key and no Goodreads password. See [Goodreads shelf](#goodreads-shelf).
 
 ## Prerequisites
 
@@ -86,6 +87,39 @@ Before running the script, ensure you have the following installed:
 3.  **Subsequent Runs**:
     * On subsequent runs, the script will load the saved configuration from `libby_config.json`.
     * It will then list the audiobooks currently on your Libby shelf and prompt you to enter the number corresponding to the audiobook you wish to download.
+
+## Goodreads shelf
+
+The official Goodreads API has been closed to new developer keys since December 2020. The public shelf RSS feed (`https://www.goodreads.com/review/list_rss/<user_id>?shelf=to-read`) was discontinued in October 2026: it returns HTTP 404, and the signed-out shelf HTML (`/review/list/<user_id>`) redirects to the sign-in page. Both were checked again on 2026-12-10.
+
+What still works, with no login, is Goodreads' embeddable shelf widget (`/review/custom_widget/<user_id>`). It needs a **public** profile and a **public** shelf. Each response holds at most 100 books, so this client walks several sort orders (then a few random samples) until the count on the public profile is met or it has made 40 widget requests. Requests are spaced one second apart. If a harvest comes up short it says so and is safe to run again.
+
+`GOODREADS_METHOD` in `libby_config.json`:
+
+| Value | Behavior |
+| --- | --- |
+| `widget` (default) | Public shelf widget. This is the method that works. |
+| `rss` | Retired RSS URL. Kept so a saved feed can be parsed, and so a live fetch reports the 404 instead of failing silently. |
+
+A signed-in browser scrape of the web shelf would also see a **private** shelf, but it would mean storing a Goodreads password and driving a second Playwright session. That is not implemented. Use the widget unless you need a private shelf; in that case the shelf has to be made public, or a later signed-in method would have to be added.
+
+Add these keys to `libby_config.json` (the file stays gitignored; do not commit it):
+
+```json
+"GOODREADS_USER_ID": "12345678",
+"GOODREADS_SHELF": "to-read",
+"GOODREADS_METHOD": "widget"
+```
+
+`GOODREADS_USER_ID` is the number in `https://www.goodreads.com/user/show/12345678`. A full profile URL is also accepted. `GOODREADS_SHELF` defaults to `to-read`.
+
+List the shelf without opening Libby:
+
+```bash
+python libby_download.py --list-goodreads
+```
+
+Exit codes for that command: `0` the profile count was met, `2` config missing or unreadable, `3` Goodreads could not be read, `4` the harvest was incomplete.
 
 ## Troubleshooting & Debugging
 
