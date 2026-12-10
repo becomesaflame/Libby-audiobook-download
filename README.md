@@ -121,6 +121,20 @@ python libby_download.py --list-goodreads
 
 Exit codes for that command: `0` the profile count was met, `2` config missing or unreadable, `3` Goodreads could not be read, `4` the harvest was incomplete.
 
+## Placing a Libby hold
+
+`place_audiobook_hold(page, title, author)` searches the signed-in Libby catalog and places a hold on the audiobook edition. The author disambiguates. Ebook results are ignored.
+
+| Result | What happened |
+| --- | --- |
+| `placed` | Place Hold was confirmed. |
+| `already_on_hold` / `already_borrowed` | Nothing was clicked. |
+| `not_owned` | This library does not offer that audiobook. |
+| `borrowed` | The copy was available now, so the script borrowed it instead of placing a hold. |
+| `not_found` / `ambiguous` | No single audiobook match. No hold is placed. |
+
+There is no separate command for this yet; the sync flow calls it. The search box, audiobook filter, and Place Hold / Borrow controls are marked `LIVE TEST` in `libby_download.py`. They follow the same tile and `button.circ-confirm-button` patterns as shelf borrows, and still need a pass against a signed-in Libby session.
+
 ## Troubleshooting & Debugging
 
 * **`HEADLESS_MODE = False`**: In the `libby_download.py` script, set `HEADLESS_MODE = False` at the top of the file. This will make Playwright launch a visible browser window, allowing you to observe the automation steps and identify where issues might occur.

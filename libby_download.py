@@ -711,6 +711,498 @@ def borrow_audiobook_hold(page, tile, title):
     return False
 
 
+# LIVE TEST: catalog search, the audiobook filter, and Place Hold / Borrow on
+# the title page. These selectors mirror the shelf tile and borrow-confirm
+# patterns already used above. They have not been run against a signed-in
+# Libby session.
+LIBBY_SEARCH_OPEN_SELECTORS = (
+    '#footer-nav-search',  # LIVE TEST
+    'button[aria-label="Search"]',  # LIVE TEST
+    'a[aria-label="Search"]',  # LIVE TEST
+    'button[aria-label*="Search"]',  # LIVE TEST
+    'button.header-search-button',  # LIVE TEST
+)
+LIBBY_SEARCH_INPUT_SELECTORS = (
+    'input[type="search"]',  # LIVE TEST
+    'input[aria-label*="Search"]',  # LIVE TEST
+    'input[placeholder*="Search"]',  # LIVE TEST
+)
+LIBBY_SEARCH_RESULT_ROOT_SELECTORS = (
+    '.search-results',  # LIVE TEST
+    '.search-result-list',  # LIVE TEST
+    '[data-test-id="search-results"]',  # LIVE TEST
+)
+LIBBY_AUDIOBOOK_FILTER_SELECTORS = (
+    'button:has-text("Audiobooks")',  # LIVE TEST
+    'button:has-text("Audiobook")',  # LIVE TEST
+    'a:has-text("Audiobooks")',  # LIVE TEST
+    '[role="tab"]:has-text("Audiobook")',  # LIVE TEST
+)
+LIBBY_PLACE_HOLD_SELECTORS = (
+    'a[href*="/hold"]',  # LIVE TEST — parallel to the shelf a[href*="/borrow"]
+    'button:has-text("Place Hold")',  # LIVE TEST
+    'a:has-text("Place Hold")',  # LIVE TEST
+)
+LIBBY_TITLE_BORROW_SELECTORS = (
+    'a[href*="/borrow"]',  # same href shape as borrow_audiobook_hold; LIVE TEST on the title page
+    'button.circ-option-action:has-text("Borrow")',  # LIVE TEST
+    'a:has-text("Borrow")',  # LIVE TEST
+)
+LIBBY_ACTION_REGION_SELECTORS = (
+    '.title-details-actions',  # LIVE TEST
+    '.circ-options',  # LIVE TEST
+    '.title-action-button-container',  # LIVE TEST
+)
+
+
+def _click_first_visible_selector(scope, selectors):
+    """Click the first visible match. Returns the selector used, or None."""
+    for selector in selectors:
+        try:
+            loc = scope.locator(selector)
+            if loc.count() == 0:
+                continue
+            target = loc.first
+            if not target.is_visible():
+                continue
+            target.scroll_into_view_if_needed()
+            target.click(timeout=PLAYWRIGHT_TIMEOUT_MS)
+            return selector
+        except Exception:
+            continue
+    return None
+
+
+def _confirm_circ_action(page, verb):
+    """Click button.circ-confirm-button when Libby asks to confirm a circ action.
+
+    Same control borrow_audiobook_hold uses. ``verb`` is only for the log line
+    ('hold' or 'borrow').
+    """
+    confirm = page.locator('button.circ-confirm-button')
+    try:
+        confirm.first.wait_for(state='visible', timeout=PLAYWRIGHT_TIMEOUT_MS)
+        print(f"Confirming {verb}...")
+        confirm.first.scroll_into_view_if_needed()
+        confirm.first.click(timeout=PLAYWRIGHT_TIMEOUT_MS)
+        try:
+            page.wait_for_load_state('networkidle', timeout=PLAYWRIGHT_TIMEOUT_MS)
+        except PlaywrightTimeoutError:
+            pass
+        time.sleep(2)
+        return True
+    except PlaywrightTimeoutError:
+        print(f"  (No {verb} confirm button appeared.)")
+        return False
+    except Exception as e:
+        print(f"  ({verb} confirm failed: {e})")
+        return False
+
+
+def _search_result_scope(page):
+    for selector in LIBBY_SEARCH_RESULT_ROOT_SELECTORS:
+        loc = page.locator(selector).first
+        try:
+            if loc.count() and loc.is_visible():
+                return loc
+        except Exception:
+            continue
+    print("  LIVE TEST: no search-results container; reading visible title tiles.")
+    return page.locator('body')
+
+
+def _tile_format(tile):
+    try:
+        class_attr = tile.get_attribute('class') or ''
+    except Exception:
+        class_attr = ''
+    if 'data-title-tile-format_audiobook' in class_attr:
+        return 'audiobook'
+    if 'data-title-tile-format_book' in class_attr or 'ebook' in class_attr:
+        return 'ebook'
+    try:
+        text = normalize_text(tile.inner_text()).lower()
+    except Exception:
+        text = ''
+    if 'audiobook' in text:
+        return 'audiobook'
+    if 'ebook' in text:
+        return 'ebook'
+    return 'unknown'
+
+
+def collect_libby_search_entries(page, audiobook_filter_applied=False):
+    """Visible search-result tiles as {title, author, format, index}.
+
+    LIVE TEST: result tiles are expected to reuse .title-tile.
+    """
+    scope = _search_result_scope(page)
+    tiles = scope.locator('.title-tile')
+    entries = []
+    try:
+        count = tiles.count()
+    except Exception:
+        count = 0
+    print(f"  Search tiles visible: {count}")
+    for i in range(count):
+        tile = tiles.nth(i)
+        try:
+            if not tile.is_visible():
+                continue
+        except Exception:
+            continue
+        title_text = ''
+        try:
+            title_el = tile.locator('.title-tile-title').first
+            if title_el.count():
+                title_text = normalize_text(title_el.text_content())
+        except Exception:
+            pass
+        author_text = ''
+        for selector in ('.title-tile-author', '.title-tile-creator', '.title-tile-subtitle'):
+            try:
+                element = tile.locator(selector).first
+                if element.count() and element.is_visible():
+                    candidate = normalize_text(element.text_content())
+                    if candidate:
+                        author_text = candidate
+                        break
+            except Exception:
+                continue
+        fmt = _tile_format(tile)
+        if fmt == 'unknown' and audiobook_filter_applied:
+            fmt = 'audiobook'
+        if not title_text:
+            continue
+        entries.append({
+            'title': title_text,
+            'author': author_text,
+            'format': fmt,
+            'index': i,
+        })
+    return entries
+
+
+def collect_title_action_labels(page):
+    """Visible button/link labels and the action-region text. LIVE TEST selectors."""
+    root = None
+    for selector in LIBBY_ACTION_REGION_SELECTORS:
+        loc = page.locator(selector).first
+        try:
+            if loc.count() and loc.is_visible():
+                root = loc
+                break
+        except Exception:
+            continue
+    scope = root if root is not None else page.locator('body')
+    labels = []
+    try:
+        controls = scope.locator('button, a')
+        count = min(controls.count(), 40)
+        for i in range(count):
+            element = controls.nth(i)
+            try:
+                if not element.is_visible():
+                    continue
+                text = normalize_text(element.inner_text())
+                if text and text not in labels:
+                    labels.append(text)
+            except Exception:
+                continue
+    except Exception as e:
+        print(f"  Could not read title actions: {e}")
+    body = ''
+    try:
+        body = normalize_text(scope.inner_text())
+    except Exception:
+        pass
+    for selector, fallback in (
+        ('a[href*="/hold"]', 'Place Hold'),  # LIVE TEST
+        ('a[href*="/borrow"]', 'Borrow'),  # LIVE TEST
+        ('a[href*="/return"]', 'Return Title'),  # LIVE TEST
+    ):
+        try:
+            loc = scope.locator(selector)
+            if loc.count() and loc.first.is_visible():
+                text = normalize_text(loc.first.inner_text()) or fallback
+                if text not in labels:
+                    labels.append(text)
+        except Exception:
+            continue
+    return labels, body
+
+
+def open_libby_search(page):
+    """Open the catalog search box. LIVE TEST: search button id/label."""
+    print("Opening Libby search...")
+    clicked = _click_first_visible_selector(page, LIBBY_SEARCH_OPEN_SELECTORS)
+    if not clicked:
+        print("  Search button not found. LIVE TEST: opening https://libbyapp.com/search.")
+        try:
+            page.goto(
+                'https://libbyapp.com/search',
+                wait_until='domcontentloaded',
+                timeout=PLAYWRIGHT_TIMEOUT_MS,
+            )
+        except Exception as e:
+            print(f"  Could not open Libby search: {e}")
+            return False
+    try:
+        page.wait_for_load_state('networkidle', timeout=PLAYWRIGHT_TIMEOUT_MS)
+    except PlaywrightTimeoutError:
+        pass
+    time.sleep(2)
+    save_snapshot(page, "search_opened")
+    return True
+
+
+def submit_libby_search(page, query):
+    """Fill the catalog search box and submit. LIVE TEST: input selector."""
+    print(f"Searching Libby for '{query}'...")
+    for selector in LIBBY_SEARCH_INPUT_SELECTORS:
+        loc = page.locator(selector)
+        try:
+            if loc.count() == 0 or not loc.first.is_visible():
+                continue
+            loc.first.fill(query, timeout=PLAYWRIGHT_TIMEOUT_MS)
+            loc.first.press('Enter')
+            try:
+                page.wait_for_load_state('networkidle', timeout=PLAYWRIGHT_TIMEOUT_MS)
+            except PlaywrightTimeoutError:
+                pass
+            time.sleep(3)
+            save_snapshot(page, "search_results")
+            return True
+        except Exception:
+            continue
+    print("  LIVE TEST: Libby search input was not found.")
+    return False
+
+
+def _apply_audiobook_filter(page):
+    """Click an Audiobook format chip when one is visible. LIVE TEST."""
+    clicked = _click_first_visible_selector(page, LIBBY_AUDIOBOOK_FILTER_SELECTORS)
+    if not clicked:
+        print("  No audiobook filter chip found. Filtering by tile format instead.")
+        return False
+    print(f"  Audiobook filter clicked ({clicked}).")
+    try:
+        page.wait_for_load_state('networkidle', timeout=PLAYWRIGHT_TIMEOUT_MS)
+    except PlaywrightTimeoutError:
+        pass
+    time.sleep(2)
+    return True
+
+
+def _open_search_result(page, index):
+    """Open search result ``index``. LIVE TEST: a.title-tile-action inside the result."""
+    scope = _search_result_scope(page)
+    tile = scope.locator('.title-tile').nth(index)
+    link = tile.locator('a.title-tile-action')
+    try:
+        if link.count() and link.first.is_visible():
+            link.first.click(timeout=PLAYWRIGHT_TIMEOUT_MS)
+        else:
+            tile.click(timeout=PLAYWRIGHT_TIMEOUT_MS)
+    except Exception as e:
+        print(f"  Could not open search result {index}: {e}")
+        return False
+    try:
+        page.wait_for_load_state('networkidle', timeout=PLAYWRIGHT_TIMEOUT_MS)
+    except PlaywrightTimeoutError:
+        pass
+    time.sleep(2)
+    save_snapshot(page, "title_before_hold")
+    return True
+
+
+def borrow_audiobook_from_title_page(page, title):
+    """Borrow an audiobook that is available now on the open title page.
+
+    LIVE TEST: the Borrow control on the title page (not the shelf hold tile).
+    Uses the same circ-confirm-button as borrow_audiobook_hold. Returns True
+    when Libby shows the post-borrow success page or a matching loan tile.
+    """
+    print(f"Available now — borrowing '{title}' instead of placing a hold...")
+    clicked = _click_first_visible_selector(page, LIBBY_TITLE_BORROW_SELECTORS)
+    if not clicked:
+        print(f"  No Borrow control on the title page for '{title}'.")
+        save_snapshot(page, "borrow_control_missing")
+        return False
+    try:
+        page.wait_for_load_state('networkidle', timeout=PLAYWRIGHT_TIMEOUT_MS)
+    except PlaywrightTimeoutError:
+        pass
+    time.sleep(2)
+    save_snapshot(page, "after_title_borrow_click")
+    _confirm_circ_action(page, 'borrow')
+
+    print("Waiting for borrow to complete...")
+    wait_sec = min(45, PLAYWRIGHT_TIMEOUT_MS / 1000.0)
+    deadline = time.time() + wait_sec
+    while time.time() < deadline:
+        if borrow_success_visible(page, title):
+            print(f"Borrow succeeded: '{title}' (Open Audiobook on success page).")
+            save_snapshot(page, "after_borrow_loan")
+            return True
+        loans = audiobook_loan_tiles(page).all()
+        for loan_tile in loans:
+            try:
+                title_el = loan_tile.locator('.title-tile-title').first
+                loan_title = normalize_text(title_el.text_content()) if title_el else ''
+                if title_matches(title, loan_title):
+                    print(f"Borrow succeeded: '{loan_title}' is on your loans shelf.")
+                    save_snapshot(page, "after_borrow_loan")
+                    return True
+            except Exception:
+                continue
+        time.sleep(0.5)
+    print(f"Timed out waiting for '{title}' borrow to complete.")
+    save_snapshot(page, "borrow_timeout")
+    return False
+
+
+def _hold_placed_now(page):
+    labels, body = collect_title_action_labels(page)
+    if classify_libby_title_actions(labels, body) == HOLD_ALREADY_ON_HOLD:
+        return True
+    text = body.lower()
+    return any(phrase in text for phrase in (
+        'hold placed',
+        'on the wait list',
+        'on the waiting list',
+        "you're number",
+        'you are number',
+    ))
+
+
+def _search_and_open_audiobook(page, title, author):
+    """Search, keep audiobook hits only, open the disambiguated result.
+
+    Returns (entry, status). status is 'match' or a HOLD_* miss/failure.
+    """
+    if not open_libby_search(page):
+        return None, HOLD_FAILED
+    queries = []
+    full = normalize_text(f"{title} {author}")
+    if full:
+        queries.append(full)
+    title_only = normalize_text(title)
+    if title_only and title_only not in queries:
+        queries.append(title_only)
+
+    last_status = HOLD_NOT_FOUND
+    for attempt, query in enumerate(queries):
+        if attempt and not open_libby_search(page):
+            return None, HOLD_FAILED
+        if not submit_libby_search(page, query):
+            return None, HOLD_FAILED
+        filtered = _apply_audiobook_filter(page)
+        try:
+            page.wait_for_selector('.title-tile', timeout=PLAYWRIGHT_TIMEOUT_MS)
+        except PlaywrightTimeoutError:
+            print(f"  No title tiles for '{query}'.")
+            last_status = HOLD_NOT_FOUND
+            continue
+        entries = collect_libby_search_entries(page, audiobook_filter_applied=filtered)
+        chosen, status = pick_audiobook_search_result(entries, title, author)
+        if status == HOLD_AMBIGUOUS:
+            print(f"  More than one audiobook matched '{query}'. Not guessing.")
+            return None, HOLD_AMBIGUOUS
+        if status != 'match':
+            print(f"  No audiobook match for '{query}' ({status}).")
+            last_status = status
+            continue
+        print(f"  Opening audiobook '{chosen.get('title')}' by {chosen.get('author') or '(unknown author)'}.")
+        if not _open_search_result(page, chosen['index']):
+            return None, HOLD_FAILED
+        return chosen, 'match'
+    return None, last_status
+
+
+def place_audiobook_hold(page, title, author=''):
+    """Search Libby for an audiobook and place a hold.
+
+    ``author`` disambiguates. Only audiobook-format results are eligible.
+
+    Handled cases, returned in ``status``:
+    * ``placed`` — Place Hold was confirmed.
+    * ``already_on_hold`` / ``already_borrowed`` — nothing clicked.
+    * ``not_owned`` — the library does not offer this audiobook.
+    * ``borrowed`` — the copy was available now, so Borrow was confirmed
+      instead of a hold. The success page is left open.
+    * ``available_now`` — Borrow was the right action but did not complete.
+    * ``not_found`` / ``ambiguous`` / ``failed`` / ``unknown``.
+
+    LIVE TEST: search, filter, and title-page selectors. See the
+    LIBBY_*_SELECTORS constants above.
+    """
+    print(f"Placing an audiobook hold for '{title}'" + (f" by {author}" if author else "") + "...")
+    chosen, status = _search_and_open_audiobook(page, title, author)
+    if status != 'match':
+        detail = {
+            HOLD_NOT_FOUND: 'No audiobook edition matched that title and author.',
+            HOLD_AMBIGUOUS: 'More than one audiobook matched; not placing a hold.',
+            HOLD_FAILED: 'Libby search could not be driven.',
+        }.get(status, '')
+        return hold_result(status, title, author, detail)
+
+    matched_title = chosen.get('title') or title
+    matched_author = chosen.get('author') or author
+    labels, body = collect_title_action_labels(page)
+    action = classify_libby_title_actions(labels, body)
+    print(f"  Title actions classified as {action}. Labels: {labels}")
+
+    if action == HOLD_ALREADY_ON_HOLD:
+        print(f"  '{matched_title}' is already on hold.")
+        return hold_result(HOLD_ALREADY_ON_HOLD, matched_title, matched_author, body[:240])
+    if action == HOLD_ALREADY_BORROWED:
+        print(f"  '{matched_title}' is already borrowed.")
+        return hold_result(HOLD_ALREADY_BORROWED, matched_title, matched_author, body[:240])
+    if action == HOLD_NOT_OWNED:
+        print(f"  '{matched_title}' is not available from this library.")
+        return hold_result(HOLD_NOT_OWNED, matched_title, matched_author, body[:240])
+    if action == HOLD_AVAILABLE_NOW:
+        if borrow_audiobook_from_title_page(page, matched_title):
+            return hold_result(
+                HOLD_BORROWED, matched_title, matched_author,
+                'Available now — borrowed instead of placing a hold.',
+            )
+        return hold_result(
+            HOLD_AVAILABLE_NOW, matched_title, matched_author,
+            'Available now, but Borrow did not complete.',
+        )
+    if action != HOLD_CAN_PLACE:
+        print(f"  Could not tell how to hold '{matched_title}' ({action}).")
+        save_snapshot(page, "hold_action_unknown")
+        return hold_result(HOLD_UNKNOWN, matched_title, matched_author, body[:240])
+
+    print(f"Clicking Place Hold for '{matched_title}'...")
+    if not _click_first_visible_selector(page, LIBBY_PLACE_HOLD_SELECTORS):
+        print(f"  Place Hold control was not clickable for '{matched_title}'.")
+        save_snapshot(page, "place_hold_missing")
+        return hold_result(HOLD_FAILED, matched_title, matched_author, 'Place Hold control not found.')
+    try:
+        page.wait_for_load_state('networkidle', timeout=PLAYWRIGHT_TIMEOUT_MS)
+    except PlaywrightTimeoutError:
+        pass
+    time.sleep(2)
+    save_snapshot(page, "after_place_hold_click")
+    _confirm_circ_action(page, 'hold')
+    save_snapshot(page, "after_hold_confirm")
+
+    wait_sec = min(30, PLAYWRIGHT_TIMEOUT_MS / 1000.0)
+    deadline = time.time() + wait_sec
+    while time.time() < deadline:
+        if _hold_placed_now(page):
+            print(f"Hold placed: '{matched_title}'.")
+            return hold_result(HOLD_PLACED, matched_title, matched_author)
+        time.sleep(0.5)
+    print(f"Timed out waiting for the hold on '{matched_title}' to confirm.")
+    save_snapshot(page, "hold_timeout")
+    return hold_result(HOLD_FAILED, matched_title, matched_author, 'Hold confirmation timed out.')
+
+
 def prompt_borrow_hold(page, preferred_title=''):
     """Text menu: borrow a hold from the shelf, or leave the browser open for a manual tap.
 
@@ -807,6 +1299,232 @@ def title_matches(requested, candidate):
     req = requested.lower()
     cand = candidate.lower()
     return req in cand or cand in req
+
+
+# Outcomes from place_audiobook_hold / classify_libby_title_actions.
+HOLD_PLACED = 'placed'
+HOLD_ALREADY_ON_HOLD = 'already_on_hold'
+HOLD_ALREADY_BORROWED = 'already_borrowed'
+HOLD_NOT_OWNED = 'not_owned'
+HOLD_AVAILABLE_NOW = 'available_now'
+HOLD_BORROWED = 'borrowed'
+HOLD_NOT_FOUND = 'not_found'
+HOLD_AMBIGUOUS = 'ambiguous'
+HOLD_FAILED = 'failed'
+HOLD_UNKNOWN = 'unknown'
+HOLD_CAN_PLACE = 'can_place'
+
+
+def hold_result(status, title='', author='', detail=''):
+    """Structured result for place_audiobook_hold. No Playwright objects."""
+    return {
+        'status': status,
+        'title': title or '',
+        'author': author or '',
+        'detail': detail or '',
+    }
+
+
+def _author_tokens(name):
+    """Name tokens, lowercased, with a file-as comma flipped into the same set."""
+    name = normalize_text(name).lower()
+    if not name:
+        return []
+    if ',' in name:
+        last, _, rest = name.partition(',')
+        raw = rest.split() + last.split()
+    else:
+        raw = name.split()
+    return [part.strip('.') for part in raw if part.strip('.')]
+
+
+def author_last_name(name):
+    """Last token of a display name, or the surname before a comma in file-as form."""
+    name = normalize_text(name).lower()
+    if not name:
+        return ''
+    if ',' in name:
+        name = name.split(',', 1)[0].strip()
+    parts = name.split()
+    return parts[-1] if parts else ''
+
+
+def author_matches(requested, candidate):
+    """True when candidate is the requested author, or when no author was given.
+
+    'Le Guin, Ursula K.' matches 'Ursula K. Le Guin'. A shared surname is not
+    enough when the other name tokens differ ('Frank Herbert' vs 'Brian Herbert').
+    A surname alone ('Herbert') matches a full name with that surname.
+    An empty candidate does not satisfy a requested author.
+    """
+    if not requested:
+        return True
+    if not candidate:
+        return False
+    req = normalize_text(requested).lower()
+    cand = normalize_text(candidate).lower()
+    if req == cand or req in cand or cand in req:
+        return True
+    req_last = author_last_name(requested)
+    cand_last = author_last_name(candidate)
+    if not req_last or req_last != cand_last:
+        return False
+    req_tokens = set(_author_tokens(requested))
+    cand_tokens = set(_author_tokens(candidate))
+    if len(req_tokens) <= 1 or len(cand_tokens) <= 1:
+        return True
+    return bool((req_tokens & cand_tokens) - {req_last})
+
+
+def titles_equivalent(requested, candidate):
+    """True when two titles match after case and punctuation are stripped."""
+    def _norm(value):
+        return re.sub(r'[^a-z0-9]+', ' ', normalize_text(value).lower()).strip()
+    left, right = _norm(requested), _norm(candidate)
+    return bool(left) and left == right
+
+
+def matching_entries(entries, title, author=''):
+    """Shelf rows whose title matches. Prefer an author match when one was given.
+
+    A row with a blank author stays eligible only when no row has a matching
+    author. Shelf tiles sometimes omit the creator line.
+    """
+    title_hits = [entry for entry in entries if title_matches(title, entry.get('title', ''))]
+    if not author or not title_hits:
+        return title_hits
+    authored = [
+        entry for entry in title_hits
+        if entry.get('author') and author_matches(author, entry.get('author', ''))
+    ]
+    if authored:
+        return authored
+    return [entry for entry in title_hits if not entry.get('author')]
+
+
+def pick_audiobook_search_result(results, title, author=''):
+    """Choose one audiobook search row.
+
+    ``results`` are dicts with title, author, format ('audiobook' or other),
+    and index. Ebook rows are ignored. Returns ``(row_or_None, status)``
+    where status is ``match``, ``not_found``, or ``ambiguous``.
+    """
+    audiobooks = [row for row in results if (row.get('format') or '') == 'audiobook']
+
+    def _author_ok(row):
+        if not author:
+            return True
+        return author_matches(author, row.get('author', ''))
+
+    exact = [
+        row for row in audiobooks
+        if titles_equivalent(title, row.get('title', '')) and _author_ok(row)
+    ]
+    if len(exact) == 1:
+        return exact[0], 'match'
+    if len(exact) > 1:
+        return None, HOLD_AMBIGUOUS
+    fuzzy = [
+        row for row in audiobooks
+        if title_matches(title, row.get('title', '')) and _author_ok(row)
+    ]
+    if len(fuzzy) == 1:
+        return fuzzy[0], 'match'
+    if len(fuzzy) > 1:
+        return None, HOLD_AMBIGUOUS
+    return None, HOLD_NOT_FOUND
+
+
+def _labels_have(labels, *needles):
+    for label in labels or []:
+        low = normalize_text(label).lower()
+        for needle in needles:
+            if needle.lower() in low:
+                return True
+    return False
+
+
+def _borrow_action_labels(labels):
+    """Visible labels that are a Borrow button, not a 'Ready to borrow!' status."""
+    hits = []
+    for label in labels or []:
+        low = normalize_text(label).lower()
+        if not low or 'place hold' in low or 'ready to borrow' in low:
+            continue
+        if low == 'borrow' or low.startswith('borrow '):
+            hits.append(label)
+    return hits
+
+
+def classify_libby_title_actions(labels, body_text=''):
+    """Classify the open Libby title page from visible button text.
+
+    ``labels`` are visible button and link strings. ``body_text`` is the
+    action region's visible text. Does not decide not_found (that is a
+    search miss). Returns a HOLD_* status, or HOLD_CAN_PLACE when Place Hold
+    is the control to click.
+
+    'ready to borrow' alone is a hold-status whisper, not an available copy.
+    A label whose text is 'Borrow' (or starts with 'Borrow ') is available now.
+    """
+    labels = list(labels or [])
+    text = normalize_text(body_text).lower()
+    combined = ' '.join([text] + [normalize_text(label).lower() for label in labels])
+    has_place = _labels_have(labels, 'place hold')
+    borrow_actions = _borrow_action_labels(labels)
+
+    if borrow_actions:
+        return HOLD_AVAILABLE_NOW
+    if has_place:
+        return HOLD_CAN_PLACE
+
+    on_hold_phrases = (
+        'on hold',
+        'wait list',
+        'waiting list',
+        'cancel hold',
+        'suspend hold',
+        'manage hold',
+        "you're number",
+        'you are number',
+    )
+    if any(phrase in combined for phrase in on_hold_phrases):
+        return HOLD_ALREADY_ON_HOLD
+    if (
+        _labels_have(labels, 'open audiobook', 'return title', 'return to library')
+        or 'borrowed until' in combined
+    ):
+        return HOLD_ALREADY_BORROWED
+
+    not_owned_phrases = (
+        'not available from your library',
+        "isn't available from your library",
+        'is not available from your library',
+        'not owned by your library',
+        'unavailable at your library',
+        'recommend to library',
+        'recommend this title',
+        'notify me',
+        'request this title',
+        'deep search',
+    )
+    if any(phrase in combined for phrase in not_owned_phrases) or _labels_have(
+        labels, 'notify me', 'deep search'
+    ):
+        return HOLD_NOT_OWNED
+    return HOLD_UNKNOWN
+
+
+def hold_is_ready(status_text):
+    """True when a shelf hold status means the copy can be borrowed now."""
+    text = normalize_text(status_text).lower()
+    if not text:
+        return False
+    if 'ready' in text and 'borrow' in text:
+        return True
+    if 'available now' in text:
+        return True
+    return False
 
 
 def explain_missing_audiobook(page, requested_title):
