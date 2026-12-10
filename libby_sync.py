@@ -649,7 +649,8 @@ def adopt_runtime_config(config=None):
     return config
 
 
-def sync_goodreads_to_libby(page, state_path=None, recheck_days=DEFAULT_RECHECK_DAYS, config=None):
+def sync_goodreads_to_libby(page, state_path=None, recheck_days=DEFAULT_RECHECK_DAYS, config=None,
+                            limit=None):
     """Poll Goodreads, place holds, download ready audiobooks, return them.
 
     Safe to rerun. Per-title failures are recorded and the loop continues.
@@ -685,6 +686,9 @@ def sync_goodreads_to_libby(page, state_path=None, recheck_days=DEFAULT_RECHECK_
             "that were read. Rerun to pick up the rest."
         )
     print(f"Goodreads want-to-read: {len(books)} title(s). State file: {state_path}")
+    if limit is not None and limit > 0 and len(books) > limit:
+        print(f"--limit {limit}: processing the first {limit} title(s) only.")
+        books = books[:limit]
     state = load_sync_state(state_path)
     summary = {
         'skip_done': 0,

@@ -950,6 +950,11 @@ LIBBY_SEARCH_INPUT_SELECTORS = (
     'input[placeholder*="Search"]',  # LIVE TEST
 )
 LIBBY_SEARCH_RESULT_ROOT_SELECTORS = (
+    # Verified live 2026-12-10: Libby's search route renders result tiles in
+    # div.chaining-group.title-list.title-list-tiles. Only used on /search/ URLs.
+    '.chaining-group.title-list.title-list-tiles',
+    '.chaining-group.title-list',
+    '.title-list-tiles',
     '.search-results',  # LIVE TEST
     '.search-result-list',  # LIVE TEST
     '[data-test-id="search-results"]',  # LIVE TEST
@@ -961,11 +966,13 @@ LIBBY_AUDIOBOOK_FILTER_SELECTORS = (
     '[role="tab"]:has-text("Audiobook")',  # LIVE TEST
 )
 LIBBY_PLACE_HOLD_SELECTORS = (
+    'button:text-is("Place Hold")',  # search-result tile, verified live 2026-12-10
     'a[href*="/hold"]',  # LIVE TEST — parallel to the shelf a[href*="/borrow"]
     'button:has-text("Place Hold")',  # LIVE TEST
     'a:has-text("Place Hold")',  # LIVE TEST
 )
 LIBBY_TITLE_BORROW_SELECTORS = (
+    'button:text-is("Borrow")',  # search-result tile, verified live 2026-12-10
     'a[href*="/borrow"]',  # same href shape as borrow_audiobook_hold; LIVE TEST on the title page
     'button.circ-option-action:has-text("Borrow")',  # LIVE TEST
     'a:has-text("Borrow")',  # LIVE TEST
@@ -1355,28 +1362,41 @@ def detect_library_key_from_page(page):
 
 
 def classify_search_readiness(spinner_visible=False, has_results_container=False,
-                              result_tile_count=0, visible_text=''):
+                              result_tile_count=0, visible_text='', ready_marker=None):
     """``loading``, ``results``, ``no_results``, or ``not_ready``.
 
     ``loading`` and ``not_ready`` are not a confirmed miss. Tiles only count
-    when they sit in the results container.
+    when they sit in the results container. The "Search Results" heading or a
+    "Page N of M" marker means the page has rendered, so a hidden spinner left
+    in the DOM does not hold it in ``loading``.
     """
-    text = re.sub(r'\s+', ' ', str(visible_text or '')).strip().lower()
+    raw = str(visible_text or '')
+    text = re.sub(r'\s+', ' ', raw).strip().lower()
     no_results = any(phrase in text for phrase in SEARCH_NO_RESULTS_PHRASES)
-    if spinner_visible:
+    if ready_marker is None:
+        ready_marker = search_ready_marker_present(raw)
+    has_tiles = has_results_container and int(result_tile_count or 0) > 0
+    if spinner_visible and not (ready_marker and (has_tiles or no_results)):
         return 'loading'
+    if has_tiles:
+        return 'results'
     if no_results:
         return 'no_results'
-    if has_results_container and int(result_tile_count or 0) > 0:
-        return 'results'
     # An empty container with no explicit "no results" copy is still loading.
     # Timing out on that must be retried, not stored as not_found.
     return 'not_ready'
 
 
 def _search_result_scope(page):
-    """The search-results container only. Never the whole page (shelf/home tiles)."""
+    """The search-results container only. Never the whole page (shelf/home tiles).
+
+    The title-list containers are only accepted on a /search/ route, because the
+    shelf uses the same classes.
+    """
+    on_search = _on_search_route(page)
     for selector in LIBBY_SEARCH_RESULT_ROOT_SELECTORS:
+        if 'title-list' in selector and not on_search:
+            continue
         loc = page.locator(selector).first
         try:
             if loc.count() and loc.is_visible():
@@ -1386,11 +1406,49 @@ def _search_result_scope(page):
     return None
 
 
+# Runs in the page. A spinner only counts when it is rendered with a nonzero
+# box, is not inside an aria-hidden subtree, and is not the mini-player's
+# playback spinner. Libby keeps hidden zero-size spinners in the DOM at all times.
+_VISIBLE_SPINNER_JS = """(selectors) => {
+  const seen = new Set();
+  for (const sel of selectors) {
+    for (const el of document.querySelectorAll(sel)) {
+      if (seen.has(el)) continue;
+      seen.add(el);
+      if (el.closest('[aria-hidden="true"]')) continue;
+      if (el.closest('[class*="mini-player"]')) continue;
+      const r = el.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) continue;
+      const cs = getComputedStyle(el);
+      if (cs.display === 'none' || cs.visibility === 'hidden' || Number(cs.opacity) === 0) continue;
+      return true;
+    }
+  }
+  return false;
+}"""
+
+
 def _search_spinner_visible(page):
-    for selector in SEARCH_LOADING_SELECTORS:
-        if _locator_is_visible(page, selector):
-            return True
-    return False
+    """True only for a spinner that is actually on screen in the main area."""
+    try:
+        return bool(page.evaluate(_VISIBLE_SPINNER_JS, list(SEARCH_LOADING_SELECTORS)))
+    except Exception:
+        return False
+
+
+def _on_search_route(page):
+    try:
+        return '/search/' in (page.url or '')
+    except Exception:
+        return False
+
+
+SEARCH_READY_MARKER_RE = re.compile(r'(^|\n)\s*search results\s*(\n|$)|\bpage \d+ of \d+\b', re.I)
+
+
+def search_ready_marker_present(visible_text):
+    """Libby's "Search Results" heading or a "Page N of M" marker is on screen."""
+    return bool(SEARCH_READY_MARKER_RE.search(str(visible_text or '')))
 
 
 def read_search_readiness(page):
@@ -1404,11 +1462,10 @@ def read_search_readiness(page):
         except Exception:
             tile_count = 0
     visible = ''
-    if scope is None or spinner or tile_count == 0:
-        try:
-            visible = page.locator('body').inner_text(timeout=1000)
-        except Exception:
-            visible = ''
+    try:
+        visible = page.locator('body').inner_text(timeout=1000)
+    except Exception:
+        visible = ''
     return classify_search_readiness(
         spinner_visible=spinner,
         has_results_container=scope is not None,
@@ -1469,6 +1526,12 @@ def _tile_format(tile):
     return 'unknown'
 
 
+def author_from_tile_label(label):
+    """Author from a tile link label like "Audiobook: Ringworld, by Larry Niven"."""
+    match = re.search(r',\s+by\s+(.+?)\s*$', normalize_text(label or ''))
+    return match.group(1).strip() if match else ''
+
+
 def collect_libby_search_entries(page, audiobook_filter_applied=False):
     """Visible search-result tiles as {title, author, format, index}.
 
@@ -1501,16 +1564,26 @@ def collect_libby_search_entries(page, audiobook_filter_applied=False):
         except Exception:
             pass
         author_text = ''
-        for selector in ('.title-tile-author', '.title-tile-creator', '.title-tile-subtitle'):
+        # .title-tile-author is aria-hidden (data-access="visual"), so read its
+        # text without a visibility check. The action link's aria-label
+        # ("Audiobook: <title>, by <author>") is the fallback.
+        for selector in ('.title-tile-author', '.title-tile-creator'):
             try:
                 element = tile.locator(selector).first
-                if element.count() and element.is_visible():
+                if element.count():
                     candidate = normalize_text(element.text_content())
                     if candidate:
                         author_text = candidate
                         break
             except Exception:
                 continue
+        if not author_text:
+            try:
+                link = tile.locator('a.title-tile-action').first
+                if link.count():
+                    author_text = author_from_tile_label(link.get_attribute('aria-label') or '')
+            except Exception:
+                pass
         fmt = _tile_format(tile)
         if fmt == 'unknown' and audiobook_filter_applied:
             fmt = 'audiobook'
@@ -1572,6 +1645,55 @@ def collect_title_action_labels(page):
         except Exception:
             continue
     return labels, body
+
+
+def collect_tile_action_labels(tile):
+    """Visible button/link labels in one search-result tile, plus its status text.
+
+    The status is the tile's .title-status aria-label, e.g. "Title Status:
+    Available to borrow" or "Title Status: Wait list, ~2 weeks".
+    """
+    labels = []
+    try:
+        controls = tile.locator('button, a')
+        for i in range(min(controls.count(), 40)):
+            element = controls.nth(i)
+            try:
+                if not element.is_visible():
+                    continue
+                text = normalize_text(element.inner_text())
+                if text and len(text) <= 40 and text not in labels:
+                    labels.append(text)
+            except Exception:
+                continue
+    except Exception as e:
+        print(f"  Could not read tile actions: {e}")
+    status = ''
+    try:
+        status_el = tile.locator('.title-status').first
+        if status_el.count():
+            status = normalize_text(status_el.get_attribute('aria-label') or '')
+    except Exception:
+        pass
+    return labels, status
+
+
+def wait_for_tile_actions(tile, timeout_s=20):
+    """Tile labels once Libby has finished "Scanning for availability...".
+
+    A fresh result tile shows that status with no Borrow / Place Hold /
+    Notify Me button for a moment. Waits until the tile classifies as
+    something other than unknown, or the timeout passes.
+    """
+    deadline = time.time() + timeout_s
+    labels, status = collect_tile_action_labels(tile)
+    while time.time() < deadline:
+        scanning = 'scanning' in (status or '').lower()
+        if not scanning and classify_libby_title_actions(labels, status) != HOLD_UNKNOWN:
+            break
+        time.sleep(0.5)
+        labels, status = collect_tile_action_labels(tile)
+    return labels, status
 
 
 def open_libby_search(page, query=None, library_key=None):
@@ -1686,7 +1808,7 @@ def _open_search_result(page, index):
     return True
 
 
-def borrow_audiobook_from_title_page(page, title):
+def borrow_audiobook_from_title_page(page, title, scope=None):
     """Borrow an audiobook that is available now on the open title page.
 
     LIVE TEST: the Borrow control on the title page (not the shelf hold tile).
@@ -1694,7 +1816,7 @@ def borrow_audiobook_from_title_page(page, title):
     when Libby shows the post-borrow success page or a matching loan tile.
     """
     print(f"Available now — borrowing '{title}' instead of placing a hold...")
-    clicked = _click_first_visible_selector(page, LIBBY_TITLE_BORROW_SELECTORS)
+    clicked = _click_first_visible_selector(scope if scope is not None else page, LIBBY_TITLE_BORROW_SELECTORS)
     if not clicked:
         print(f"  No Borrow control on the title page for '{title}'.")
         save_snapshot(page, "borrow_control_missing")
@@ -1732,10 +1854,21 @@ def borrow_audiobook_from_title_page(page, title):
     return False
 
 
-def _hold_placed_now(page):
+def _hold_placed_now(page, tile=None):
+    if tile is not None:
+        try:
+            t_labels, t_status = collect_tile_action_labels(tile)
+            if classify_libby_title_actions(t_labels, t_status) == HOLD_ALREADY_ON_HOLD:
+                return True
+        except Exception:
+            pass
     labels, body = collect_title_action_labels(page)
     if classify_libby_title_actions(labels, body) == HOLD_ALREADY_ON_HOLD:
         return True
+    try:
+        body = normalize_text(page.locator('body').inner_text(timeout=2000))
+    except Exception:
+        pass
     text = body.lower()
     return any(phrase in text for phrase in (
         'hold placed',
@@ -1761,10 +1894,10 @@ def _run_one_search(page, query):
     readiness = wait_for_search_results(page)
     if readiness != 'results':
         return readiness, False
-    filtered = _apply_audiobook_filter(page)
-    if filtered:
-        readiness = wait_for_search_results(page)
-    return readiness, filtered
+    # The format chip is a toggle whose state is hard to read, so it is not
+    # clicked. Result tiles carry data-title-tile-format_audiobook, which is
+    # what pick_audiobook_search_result filters on.
+    return readiness, False
 
 
 def _search_and_open_audiobook(page, title, author):
@@ -1804,9 +1937,9 @@ def _search_and_open_audiobook(page, title, author):
             print(f"  No audiobook match for '{query}' ({status}).")
             last_status = status
             continue
-        print(f"  Opening audiobook '{chosen.get('title')}' by {chosen.get('author') or '(unknown author)'}.")
-        if not _open_search_result(page, chosen['index']):
-            return None, HOLD_FAILED
+        print(f"  Matched audiobook '{chosen.get('title')}' by {chosen.get('author') or '(unknown author)'}.")
+        chosen = dict(chosen)
+        chosen['_tile'] = scope.locator('.title-tile').nth(chosen['index'])
         return chosen, 'match'
     return None, last_status
 
@@ -1845,6 +1978,15 @@ def place_audiobook_hold(page, title, author=''):
         if kind in ('available', 'hold'):
             print(f"  OverDrive catalog: audiobook is {kind}. Libby will borrow or place the hold.")
     chosen, status = _search_and_open_audiobook(page, title, author)
+    if status == HOLD_NOT_FOUND:
+        # The search settled (results or Libby's own "No results") and no
+        # audiobook tile matched. That is a confirmed "not carried", so the
+        # 30-day recheck applies. A search that never settled is HOLD_FAILED.
+        print(f"  No audiobook edition of '{title}' in this library's catalog.")
+        return hold_result(
+            HOLD_NOT_OWNED, title, author,
+            'search settled with no matching audiobook',
+        )
     if status != 'match':
         detail = {
             HOLD_NOT_FOUND: 'No audiobook edition matched that title and author.',
@@ -1855,8 +1997,13 @@ def place_audiobook_hold(page, title, author=''):
 
     matched_title = chosen.get('title') or title
     matched_author = chosen.get('author') or author
-    labels, body = collect_title_action_labels(page)
+    tile = chosen.get('_tile')
+    if tile is not None:
+        labels, body = wait_for_tile_actions(tile)
+    else:
+        labels, body = collect_title_action_labels(page)
     action = classify_libby_title_actions(labels, body)
+    click_scope = tile if tile is not None else page
     print(f"  Title actions classified as {action}. Labels: {labels}")
 
     if action == HOLD_ALREADY_ON_HOLD:
@@ -1869,7 +2016,7 @@ def place_audiobook_hold(page, title, author=''):
         print(f"  '{matched_title}' is not available from this library.")
         return hold_result(HOLD_NOT_OWNED, matched_title, matched_author, body[:240])
     if action == HOLD_AVAILABLE_NOW:
-        if borrow_audiobook_from_title_page(page, matched_title):
+        if borrow_audiobook_from_title_page(page, matched_title, scope=click_scope):
             return hold_result(
                 HOLD_BORROWED, matched_title, matched_author,
                 'Available now — borrowed instead of placing a hold.',
@@ -1884,7 +2031,7 @@ def place_audiobook_hold(page, title, author=''):
         return hold_result(HOLD_UNKNOWN, matched_title, matched_author, body[:240])
 
     print(f"Clicking Place Hold for '{matched_title}'...")
-    if not _click_first_visible_selector(page, LIBBY_PLACE_HOLD_SELECTORS):
+    if not _click_first_visible_selector(click_scope, LIBBY_PLACE_HOLD_SELECTORS):
         print(f"  Place Hold control was not clickable for '{matched_title}'.")
         save_snapshot(page, "place_hold_missing")
         return hold_result(HOLD_FAILED, matched_title, matched_author, 'Place Hold control not found.')
@@ -1900,7 +2047,7 @@ def place_audiobook_hold(page, title, author=''):
     wait_sec = min(30, PLAYWRIGHT_TIMEOUT_MS / 1000.0)
     deadline = time.time() + wait_sec
     while time.time() < deadline:
-        if _hold_placed_now(page):
+        if _hold_placed_now(page, tile):
             print(f"Hold placed: '{matched_title}'.")
             return hold_result(HOLD_PLACED, matched_title, matched_author)
         time.sleep(0.5)
@@ -3444,7 +3591,7 @@ def download_playing_audiobook(page, book_download_dir, title_metadata, selected
     return part_count
 
 
-def run(sync=False, audiobooks_root=None, recheck_days=30):
+def run(sync=False, audiobooks_root=None, recheck_days=30, limit=None):
     """Main function to execute the automation script.
 
     sync=True polls Goodreads and does not prompt. The interactive shelf
@@ -3770,7 +3917,9 @@ def run(sync=False, audiobooks_root=None, recheck_days=30):
 
             if sync:
                 from libby_sync import sync_goodreads_to_libby
-                return sync_goodreads_to_libby(page, recheck_days=recheck_days, config=config)
+                return sync_goodreads_to_libby(
+                    page, recheck_days=recheck_days, config=config, limit=limit,
+                )
 
             base_download_dir = config['DOWNLOAD_DIRECTORY']
             downloaded_this_session = []
@@ -4146,6 +4295,12 @@ def main(argv=None):
         ),
     )
     parser.add_argument(
+        '--limit',
+        type=int,
+        default=None,
+        help='With --sync, process only the first N Want to Read titles (for a test pass).',
+    )
+    parser.add_argument(
         '--audiobooks-root',
         default=None,
         help=(
@@ -4168,7 +4323,10 @@ def main(argv=None):
         except ValueError as exc:
             print(exc)
             return 2
-        code = run(sync=True, audiobooks_root=args.audiobooks_root, recheck_days=recheck_days)
+        code = run(
+            sync=True, audiobooks_root=args.audiobooks_root,
+            recheck_days=recheck_days, limit=args.limit,
+        )
         return code if isinstance(code, int) else 1
     run(audiobooks_root=args.audiobooks_root)
     return 0

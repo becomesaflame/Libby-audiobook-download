@@ -175,6 +175,10 @@ An empty shelf (no loans and no holds) is a normal shelf, not an error. Search, 
 
 Catalog search opens `https://libbyapp.com/search/<library>/search/query-<text>/format-audiobook/page-1` when the library slug is known, so a second title does not depend on the search box still being on screen. Results are read only after the loading spinner is gone and a search-results container (or Libby's own no-results text) is visible. A timeout or a still-loading page is a retry, not "not owned," and does not start the 30-day clock. Diagnostic screenshots (`01_initial_load.png` and the rest) go to `./debug`, not the audiobooks folder.
 
+Pass `--limit N` with `--sync` to process only the first N Want to Read titles, for example `python libby_download.py --sync --limit 5` for a first live test. Goodreads read timeouts and connection errors are retried 3 times (5 s, then 15 s); if the shelf still cannot be read the pass exits 3.
+
+Search results are read from the search-route tile list (`.chaining-group.title-list.title-list-tiles`). The page counts as ready once tiles or Libby's "No results" copy are showing; a spinner only counts while it is actually on screen (not `aria-hidden`, nonzero size, not the mini-player). Each matching audiobook tile is acted on in place: **Borrow** borrows now, **Place Hold** places a hold, **Notify Me** (or no audiobook tile once the search has settled) is "not carried" and starts the 30-day recheck.
+
 State is `libby_sync_state.json` next to the script (gitignored). It is rewritten after each title, so a killed run can be started again. Exit codes: `0` every title was handled, `1` one or more titles failed or Libby sign-in did not finish, `2` config is incomplete, `3` Goodreads could not be read.
 
 The browser stays visible (`headless` is still false). Cron or systemd has to run inside a graphical session that can open Chrome, for example a user service on a logged-in desktop:

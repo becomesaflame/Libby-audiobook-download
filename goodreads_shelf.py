@@ -365,13 +365,36 @@ def _profile_url(user_id):
     return f'https://www.goodreads.com/user/show/{user_id}'
 
 
-def _default_get(url):
-    response = requests.get(
-        url,
-        headers={'User-Agent': USER_AGENT, 'Accept': '*/*'},
-        timeout=30,
-    )
-    return response.status_code, response.text
+GET_ATTEMPTS = 3
+GET_BACKOFF_SECONDS = (5, 15)
+
+
+def _default_get(url, attempts=GET_ATTEMPTS, backoff=GET_BACKOFF_SECONDS, sleep=time.sleep,
+                 request=None):
+    """GET with retries on read timeouts and connection errors.
+
+    Tries ``attempts`` times, sleeping ``backoff[i]`` (last value repeated)
+    between tries. The last error is re-raised so the caller can report that
+    Goodreads could not be read.
+    """
+    request = request or requests.get
+    last_exc = None
+    for attempt in range(1, attempts + 1):
+        try:
+            response = request(
+                url,
+                headers={'User-Agent': USER_AGENT, 'Accept': '*/*'},
+                timeout=30,
+            )
+            return response.status_code, response.text
+        except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as exc:
+            last_exc = exc
+            if attempt >= attempts:
+                break
+            wait = backoff[min(attempt - 1, len(backoff) - 1)] if backoff else 0
+            print(f"Goodreads request failed ({exc.__class__.__name__}); retry {attempt}/{attempts - 1} in {wait}s.")
+            sleep(wait)
+    raise last_exc
 
 
 def _new_widget_id(counter):
