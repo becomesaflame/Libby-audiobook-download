@@ -2,6 +2,7 @@ import os
 import re
 import sys
 import time
+import urllib.parse
 import base64
 import argparse
 import requests
@@ -260,9 +261,8 @@ def navigate_to_shelf(page, screenshot_dir=None):
         except PlaywrightTimeoutError:
             pass
         time.sleep(2)
-        if screenshot_dir:
-            screenshot_path = os.path.join(screenshot_dir, "14_on_shelf_page.png")
-            page.screenshot(path=screenshot_path)
+        # Debug shots stay in ./debug even if a caller passes the audiobooks root.
+        save_debug_screenshot(page, "14_on_shelf_page.png")
         if not wait_for_shelf_ready(page):
             print("Error: Could not return to the shelf.")
             save_snapshot(page, "shelf_return_failed")
@@ -279,6 +279,26 @@ def navigate_to_shelf(page, screenshot_dir=None):
 
 
 SNAPSHOT_DIR = 'snapshots'
+# Numbered Playwright screenshots (01_initial_load.png and the rest) go here,
+# never into the audiobooks root that ShareSync mirrors.
+DEBUG_SCREENSHOT_DIR = 'debug'
+
+
+def debug_screenshot_path(filename):
+    """Path for a diagnostic screenshot. Always under ./debug."""
+    return os.path.join(DEBUG_SCREENSHOT_DIR, os.path.basename(str(filename or 'screenshot.png')))
+
+
+def save_debug_screenshot(page, filename):
+    """Write a diagnostic screenshot under ./debug, not the audiobooks folder."""
+    try:
+        os.makedirs(DEBUG_SCREENSHOT_DIR, exist_ok=True)
+        path = debug_screenshot_path(filename)
+        page.screenshot(path=path)
+        return path
+    except Exception as e:
+        print(f"  [debug] screenshot failed for {filename}: {e}")
+        return ''
 
 
 def save_snapshot(page, name):
@@ -1001,7 +1021,88 @@ def _confirm_circ_action(page, verb):
         return False
 
 
+# A search page is not readable until the spinner is gone and a results
+# container (or Libby's own no-results copy) is up. Shelf/home tiles do not count.
+SEARCH_LOADING_SELECTORS = (
+    '.loading-spinner',  # LIVE TEST
+    '.spinner',  # LIVE TEST
+    '[class*="spinner"]',  # LIVE TEST
+    '[aria-busy="true"]',  # LIVE TEST
+    '.shibui-loading',  # LIVE TEST
+)
+SEARCH_NO_RESULTS_PHRASES = (
+    'no results',
+    'no titles',
+    'no matches',
+    "couldn't find",
+    'could not find',
+    '0 results',
+    '0 titles',
+)
+_cached_library_key = ''
+
+
+def library_key_from_locations(url='', hrefs=()):
+    """Pull a Libby library slug out of a URL or anchor hrefs.
+
+    Matches ``/search/<key>/search/...`` and ``libbyapp.com/<key>/shelf``.
+    """
+    sources = [url or '']
+    sources.extend(hrefs or [])
+    for raw in sources:
+        if not raw:
+            continue
+        match = re.search(r'/search/([^/?#]+)/search/', raw)
+        if match and not match.group(1).startswith('query-'):
+            return match.group(1)
+        match = re.search(
+            r'libbyapp\.com/([A-Za-z0-9_-]+)/(?:shelf|loans|holds|search)(?:/|$|\?)',
+            raw,
+        )
+        if match and match.group(1) not in ('search', 'shelf', 'login', 'user'):
+            return match.group(1)
+    return ''
+
+
+def build_libby_search_url(query, library_key='', audiobook_only=True):
+    """Libby catalog URL: ``/search/<lib>/search/query-<q>/format-audiobook/page-1``.
+
+    LIVE TEST: the format-audiobook path segment. Without a library slug the
+    URL is ``/search/query-<q>/...`` so a signed-in session can still route.
+    """
+    text = normalize_text(query) or str(query or '').strip()
+    encoded = urllib.parse.quote(text, safe='')
+    filt = ['format-audiobook'] if audiobook_only else []
+    key = (library_key or '').strip().strip('/')
+    if key:
+        segments = ['search', key, 'search', 'query-' + encoded, *filt, 'page-1']
+    else:
+        segments = ['search', 'query-' + encoded, *filt, 'page-1']
+    return 'https://libbyapp.com/' + '/'.join(segments)
+
+
+def classify_search_readiness(spinner_visible=False, has_results_container=False,
+                              result_tile_count=0, visible_text=''):
+    """``loading``, ``results``, ``no_results``, or ``not_ready``.
+
+    ``loading`` and ``not_ready`` are not a confirmed miss. Tiles only count
+    when they sit in the results container.
+    """
+    text = re.sub(r'\s+', ' ', str(visible_text or '')).strip().lower()
+    no_results = any(phrase in text for phrase in SEARCH_NO_RESULTS_PHRASES)
+    if spinner_visible:
+        return 'loading'
+    if no_results:
+        return 'no_results'
+    if has_results_container and int(result_tile_count or 0) > 0:
+        return 'results'
+    # An empty container with no explicit "no results" copy is still loading.
+    # Timing out on that must be retried, not stored as not_found.
+    return 'not_ready'
+
+
 def _search_result_scope(page):
+    """The search-results container only. Never the whole page (shelf/home tiles)."""
     for selector in LIBBY_SEARCH_RESULT_ROOT_SELECTORS:
         loc = page.locator(selector).first
         try:
@@ -1009,8 +1110,80 @@ def _search_result_scope(page):
                 return loc
         except Exception:
             continue
-    print("  LIVE TEST: no search-results container; reading visible title tiles.")
-    return page.locator('body')
+    return None
+
+
+def _search_spinner_visible(page):
+    for selector in SEARCH_LOADING_SELECTORS:
+        if _locator_is_visible(page, selector):
+            return True
+    return False
+
+
+def read_search_readiness(page):
+    """Classify the open search page. Tiles outside the results container are ignored."""
+    scope = _search_result_scope(page)
+    spinner = _search_spinner_visible(page)
+    tile_count = 0
+    if scope is not None:
+        try:
+            tile_count = scope.locator('.title-tile').count()
+        except Exception:
+            tile_count = 0
+    visible = ''
+    if scope is None or spinner or tile_count == 0:
+        try:
+            visible = page.locator('body').inner_text(timeout=1000)
+        except Exception:
+            visible = ''
+    return classify_search_readiness(
+        spinner_visible=spinner,
+        has_results_container=scope is not None,
+        result_tile_count=tile_count,
+        visible_text=visible,
+    )
+
+
+def wait_for_search_results(page, timeout_ms=None):
+    """Wait until results or an explicit no-results state. Never a loading page.
+
+    Returns ``results``, ``no_results``, or ``loading`` (timed out / still spinning).
+    """
+    timeout_ms = PLAYWRIGHT_TIMEOUT_MS if timeout_ms is None else timeout_ms
+    deadline = time.time() + (timeout_ms / 1000.0)
+    last = 'not_ready'
+    while True:
+        last = read_search_readiness(page)
+        if last in ('results', 'no_results'):
+            print(f"  Search page settled: {last}.")
+            return last
+        if time.time() >= deadline:
+            print(f"  Search page did not settle ({last}). Will retry this title later.")
+            save_snapshot(page, "search_still_loading")
+            return 'loading'
+        time.sleep(0.5)
+
+
+def discover_library_key(page):
+    """Best-effort library slug from the current URL and search links. LIVE TEST."""
+    global _cached_library_key
+    hrefs = []
+    try:
+        anchors = page.locator('a[href*="/search/"]')
+        count = min(anchors.count(), 40)
+        for index in range(count):
+            hrefs.append(anchors.nth(index).get_attribute('href') or '')
+    except Exception:
+        pass
+    url = ''
+    try:
+        url = page.url or ''
+    except Exception:
+        url = ''
+    key = library_key_from_locations(url, hrefs)
+    if key:
+        _cached_library_key = key
+    return _cached_library_key
 
 
 def _tile_format(tile):
@@ -1037,8 +1210,12 @@ def collect_libby_search_entries(page, audiobook_filter_applied=False):
     """Visible search-result tiles as {title, author, format, index}.
 
     LIVE TEST: result tiles are expected to reuse .title-tile.
+    Tiles outside the search-results container are ignored.
     """
     scope = _search_result_scope(page)
+    if scope is None:
+        print("  No search-results container; not reading shelf or home tiles.")
+        return []
     tiles = scope.locator('.title-tile')
     entries = []
     try:
@@ -1134,9 +1311,31 @@ def collect_title_action_labels(page):
     return labels, body
 
 
-def open_libby_search(page):
-    """Open the catalog search box. LIVE TEST: search button id/label."""
+def open_libby_search(page, query=None, library_key=None):
+    """Open catalog search, preferably by URL so a results page does not hide the box.
+
+    LIVE TEST: search route ``/search/<library>/search/query-<q>/format-audiobook/page-1``.
+    Falls back to the shelf, then the search field, when the URL does not settle.
+    """
+    key = library_key if library_key is not None else discover_library_key(page)
+    if query:
+        url = build_libby_search_url(query, library_key=key, audiobook_only=True)
+        print(f"Opening Libby search: {url}")
+        try:
+            page.goto(url, wait_until='domcontentloaded', timeout=PLAYWRIGHT_TIMEOUT_MS)
+        except Exception as e:
+            print(f"  Search URL did not load ({e}).")
+        else:
+            try:
+                page.wait_for_load_state('networkidle', timeout=PLAYWRIGHT_TIMEOUT_MS)
+            except PlaywrightTimeoutError:
+                pass
+            time.sleep(1)
+            save_debug_screenshot(page, "search_opened.png")
+            return True
     print("Opening Libby search...")
+    # A results page often has no search field. Go back to the shelf first.
+    navigate_to_shelf(page)
     clicked = _click_first_visible_selector(page, LIBBY_SEARCH_OPEN_SELECTORS)
     if not clicked:
         print("  Search button not found. LIVE TEST: opening https://libbyapp.com/search.")
@@ -1153,13 +1352,17 @@ def open_libby_search(page):
         page.wait_for_load_state('networkidle', timeout=PLAYWRIGHT_TIMEOUT_MS)
     except PlaywrightTimeoutError:
         pass
-    time.sleep(2)
-    save_snapshot(page, "search_opened")
+    time.sleep(1)
+    save_debug_screenshot(page, "search_opened.png")
     return True
 
 
 def submit_libby_search(page, query):
-    """Fill the catalog search box and submit. LIVE TEST: input selector."""
+    """Fill the catalog search box and submit. LIVE TEST: input selector.
+
+    Used only when a search URL was not available. Does not decide that the
+    library lacks the title.
+    """
     print(f"Searching Libby for '{query}'...")
     for selector in LIBBY_SEARCH_INPUT_SELECTORS:
         loc = page.locator(selector)
@@ -1172,8 +1375,8 @@ def submit_libby_search(page, query):
                 page.wait_for_load_state('networkidle', timeout=PLAYWRIGHT_TIMEOUT_MS)
             except PlaywrightTimeoutError:
                 pass
-            time.sleep(3)
-            save_snapshot(page, "search_results")
+            time.sleep(1)
+            save_debug_screenshot(page, "search_results.png")
             return True
         except Exception:
             continue
@@ -1199,6 +1402,9 @@ def _apply_audiobook_filter(page):
 def _open_search_result(page, index):
     """Open search result ``index``. LIVE TEST: a.title-tile-action inside the result."""
     scope = _search_result_scope(page)
+    if scope is None:
+        print("  No search-results container; not opening a shelf tile.")
+        return False
     tile = scope.locator('.title-tile').nth(index)
     link = tile.locator('a.title-tile-action')
     try:
@@ -1278,13 +1484,33 @@ def _hold_placed_now(page):
     ))
 
 
+def _run_one_search(page, query):
+    """Open one query and wait until the results page has actually settled.
+
+    Returns ``(readiness, audiobook_filter_applied)``. ``readiness`` is
+    ``results``, ``no_results``, or ``loading``. ``loading`` means retry
+    later; it is not evidence the library does not own the title.
+    The format chip is only clicked after the spinner is gone, so it cannot
+    be confused with a still-loading results page.
+    """
+    key = discover_library_key(page)
+    if not open_libby_search(page, query=query, library_key=key):
+        return 'loading', False
+    readiness = wait_for_search_results(page)
+    if readiness != 'results':
+        return readiness, False
+    filtered = _apply_audiobook_filter(page)
+    if filtered:
+        readiness = wait_for_search_results(page)
+    return readiness, filtered
+
+
 def _search_and_open_audiobook(page, title, author):
     """Search, keep audiobook hits only, open the disambiguated result.
 
-    Returns (entry, status). status is 'match' or a HOLD_* miss/failure.
+    Returns (entry, status). A page that is still loading is ``failed``
+    (retry next run), not ``not_found``.
     """
-    if not open_libby_search(page):
-        return None, HOLD_FAILED
     queries = []
     full = normalize_text(f"{title} {author}")
     if full:
@@ -1294,18 +1520,19 @@ def _search_and_open_audiobook(page, title, author):
         queries.append(title_only)
 
     last_status = HOLD_NOT_FOUND
-    for attempt, query in enumerate(queries):
-        if attempt and not open_libby_search(page):
+    for query in queries:
+        readiness, filtered = _run_one_search(page, query)
+        if readiness == 'loading':
+            print(f"  Search for '{query}' did not finish loading. Not recording not_found.")
             return None, HOLD_FAILED
-        if not submit_libby_search(page, query):
-            return None, HOLD_FAILED
-        filtered = _apply_audiobook_filter(page)
-        try:
-            page.wait_for_selector('.title-tile', timeout=PLAYWRIGHT_TIMEOUT_MS)
-        except PlaywrightTimeoutError:
-            print(f"  No title tiles for '{query}'.")
+        if readiness == 'no_results':
+            print(f"  Libby reported no results for '{query}'.")
             last_status = HOLD_NOT_FOUND
             continue
+        scope = _search_result_scope(page)
+        if scope is None:
+            print("  Results container missing after the page settled. Will retry.")
+            return None, HOLD_FAILED
         entries = collect_libby_search_entries(page, audiobook_filter_applied=filtered)
         chosen, status = pick_audiobook_search_result(entries, title, author)
         if status == HOLD_AMBIGUOUS:
@@ -2506,8 +2733,7 @@ def download_playing_audiobook(page, book_download_dir, title_metadata, selected
     print("Audiobook player opened. Rewinding to beginning...")
     time.sleep(5)
     save_snapshot(page, "player_opened")
-    screenshot_path = os.path.join(config['DOWNLOAD_DIRECTORY'], "16_after_audiobook_detail_load.png")
-    page.screenshot(path=screenshot_path)
+    save_debug_screenshot(page, "16_after_audiobook_detail_load.png")
 
     # Navigate to the beginning of the book so the forward pass starts from Part 1.
     # Recording is gated to strict ascending order (see handle_request), so the
@@ -2997,8 +3223,7 @@ def run(sync=False, audiobooks_root=None, recheck_days=30):
             print("Navigating to Libby login page...")
             page.goto("https://libbyapp.com/")
             page.wait_for_load_state('networkidle') # Wait for initial page load
-            screenshot_path = os.path.join(config['DOWNLOAD_DIRECTORY'], "01_initial_load.png")
-            page.screenshot(path=screenshot_path)
+            save_debug_screenshot(page, "01_initial_load.png")
 
             # Click "Yes, I Have A Library Card" button
             print("Clicking 'Yes, I Have A Library Card' button...")
@@ -3007,8 +3232,7 @@ def run(sync=False, audiobooks_root=None, recheck_days=30):
                 page.click("""button[role="button"]:has-text("Yes, I Have A Library Card")""")
                 page.wait_for_load_state('networkidle')
                 time.sleep(2) # Give a moment for the next page to load
-                screenshot_path = os.path.join(config['DOWNLOAD_DIRECTORY'], "02_after_yes_card.png")
-                page.screenshot(path=screenshot_path)
+                save_debug_screenshot(page, "02_after_yes_card.png")
             except PlaywrightTimeoutError:
                 print("Error: Could not find or click the 'Yes, I Have A Library Card' button. "
                       "The page might have changed or loaded unexpectedly.")
@@ -3021,8 +3245,7 @@ def run(sync=False, audiobooks_root=None, recheck_days=30):
                 page.click("""button[role="button"]:has-text("Search For A Library")""")
                 page.wait_for_load_state('networkidle')
                 time.sleep(2) # Give a moment for the next page to load
-                screenshot_path = os.path.join(config['DOWNLOAD_DIRECTORY'], "03_after_search_library.png")
-                page.screenshot(path=screenshot_path)
+                save_debug_screenshot(page, "03_after_search_library.png")
             except PlaywrightTimeoutError:
                 print("Error: Could not find or click the 'Search For A Library' button. "
                       "The page might have changed or loaded unexpectedly.")
@@ -3036,8 +3259,7 @@ def run(sync=False, audiobooks_root=None, recheck_days=30):
                 page.fill('#shibui-form-input-control-0001', config['LIBRARY'])
                 page.wait_for_load_state('networkidle')
                 time.sleep(3) # Give time for search results to load
-                screenshot_path = os.path.join(config['DOWNLOAD_DIRECTORY'], "04_after_library_search_input.png")
-                page.screenshot(path=screenshot_path)
+                save_debug_screenshot(page, "04_after_library_search_input.png")
             except PlaywrightTimeoutError:
                 print("Error: Could not find or fill the library search input field. "
                       "Please inspect the selector.")
@@ -3102,8 +3324,7 @@ def run(sync=False, audiobooks_root=None, recheck_days=30):
                 page.wait_for_load_state('networkidle')
                 time.sleep(3)
                 screenshot_filename = f"05_after_select_library_from_results_{config['LIBRARY_SEARCH_RESULT_INDEX']+1}.png"
-                screenshot_path = os.path.join(config['DOWNLOAD_DIRECTORY'], screenshot_filename)
-                page.screenshot(path=screenshot_path)
+                save_debug_screenshot(page, screenshot_filename)
 
             except PlaywrightTimeoutError:
                 print("Error: Library search results did not appear in time or selector is incorrect.")
@@ -3119,8 +3340,7 @@ def run(sync=False, audiobooks_root=None, recheck_days=30):
                 page.click("""button[role="button"]:has-text("Sign In With My Card")""")
                 page.wait_for_load_state('networkidle')
                 time.sleep(2) # Give a moment for the next page to load
-                screenshot_path = os.path.join(config['DOWNLOAD_DIRECTORY'], "06_after_sign_in_with_card.png")
-                page.screenshot(path=screenshot_path)
+                save_debug_screenshot(page, "06_after_sign_in_with_card.png")
             except PlaywrightTimeoutError:
                 print("Error: Could not find or click the 'Sign In With My Card' button. "
                       "The page might have changed or loaded unexpectedly.")
@@ -3179,8 +3399,7 @@ def run(sync=False, audiobooks_root=None, recheck_days=30):
                 time.sleep(3)
                 # Fix: Separated f-string for filename from os.path.join
                 filename = f"07_after_select_card_usage_{config['LIBRARY_CARD_USAGE_OPTION_INDEX']+1}.png"
-                screenshot_path = os.path.join(config['DOWNLOAD_DIRECTORY'], filename)
-                page.screenshot(path=screenshot_path)
+                save_debug_screenshot(page, filename)
 
             except PlaywrightTimeoutError as e:
                 print(f"Error: timed out during library card usage option step: {e}")
@@ -3197,8 +3416,7 @@ def run(sync=False, audiobooks_root=None, recheck_days=30):
                 page.fill('#shibui-form-input-control-0002', config['LIBRARY_CARD_NUMBER'])
                 page.wait_for_load_state('networkidle')
                 time.sleep(3) # Give time for search results to load (search happens automatically)
-                screenshot_path = os.path.join(config['DOWNLOAD_DIRECTORY'], "08_after_card_number_input.png")
-                page.screenshot(path=screenshot_path)
+                save_debug_screenshot(page, "08_after_card_number_input.png")
             except PlaywrightTimeoutError:
                 print("Error: Could not find or fill the library card number field. "
                       "Please inspect the selector.")
@@ -3211,8 +3429,7 @@ def run(sync=False, audiobooks_root=None, recheck_days=30):
                 page.click("""button[role="button"]:has-text("Next")""")
                 page.wait_for_load_state('networkidle')
                 time.sleep(2) # Give a moment for the next page to load
-                screenshot_path = os.path.join(config['DOWNLOAD_DIRECTORY'], "09_after_card_number_next.png")
-                page.screenshot(path=screenshot_path)
+                save_debug_screenshot(page, "09_after_card_number_next.png")
             except PlaywrightTimeoutError:
                 print("Error: Could not find or click the 'Next' button. "
                       "The page might have changed or loaded unexpectedly.")
@@ -3226,8 +3443,7 @@ def run(sync=False, audiobooks_root=None, recheck_days=30):
                 page.fill('#shibui-form-input-control-0003', config['LIBBY_PASSWORD'])
                 page.wait_for_load_state('networkidle')
                 time.sleep(3) # Give time for search results to load (search happens automatically)
-                screenshot_path = os.path.join(config['DOWNLOAD_DIRECTORY'], "10_after_pin_input.png")
-                page.screenshot(path=screenshot_path)
+                save_debug_screenshot(page, "10_after_pin_input.png")
             except PlaywrightTimeoutError:
                 print("Error: Could not find or fill the PIN field. "
                       "Please inspect the selector.")
@@ -3240,8 +3456,7 @@ def run(sync=False, audiobooks_root=None, recheck_days=30):
                 page.click("""button[role="button"]:has-text("Sign In")""")
                 page.wait_for_load_state('networkidle')
                 time.sleep(2) # Give a moment for the next page to load
-                screenshot_path = os.path.join(config['DOWNLOAD_DIRECTORY'], "11_after_final_sign_in.png")
-                page.screenshot(path=screenshot_path)
+                save_debug_screenshot(page, "11_after_final_sign_in.png")
             except PlaywrightTimeoutError:
                 print("Error: Could not find or click the 'Sign In' button. "
                       "The page might have changed or loaded unexpectedly.")
@@ -3254,8 +3469,7 @@ def run(sync=False, audiobooks_root=None, recheck_days=30):
                 page.click("""button[role="button"]:has-text("Next")""", timeout=5000) # Shorter timeout for optional button
                 page.wait_for_load_state('networkidle')
                 time.sleep(2)
-                screenshot_path = os.path.join(config['DOWNLOAD_DIRECTORY'], "12_after_post_login_next.png")
-                page.screenshot(path=screenshot_path)
+                save_debug_screenshot(page, "12_after_post_login_next.png")
             except PlaywrightTimeoutError:
                 print("No 'Next' button found after login, proceeding.")
             except Exception as e:
@@ -3264,8 +3478,7 @@ def run(sync=False, audiobooks_root=None, recheck_days=30):
 
             page.wait_for_load_state('networkidle', timeout=PLAYWRIGHT_TIMEOUT_MS)
             print("Login attempt complete. Checking if logged in...")
-            screenshot_path = os.path.join(config['DOWNLOAD_DIRECTORY'], "13_after_login_complete.png")
-            page.screenshot(path=screenshot_path)
+            save_debug_screenshot(page, "13_after_login_complete.png")
 
             # --- Step 2: Navigate to Audiobook ---
             print("Navigating to audiobook section...")
@@ -3276,8 +3489,7 @@ def run(sync=False, audiobooks_root=None, recheck_days=30):
                 page.click('#footer-nav-shelf')
                 page.wait_for_load_state('networkidle')
                 time.sleep(2) # Short pause for UI to settle
-                screenshot_path = os.path.join(config['DOWNLOAD_DIRECTORY'], "14_on_shelf_page.png")
-                page.screenshot(path=screenshot_path)
+                save_debug_screenshot(page, "14_on_shelf_page.png")
             except PlaywrightTimeoutError:
                 print("Error: Could not find or click the 'Shelf' button. "
                       "The footer navigation might have changed or not loaded.")
@@ -3555,8 +3767,7 @@ def run(sync=False, audiobooks_root=None, recheck_days=30):
                         pass  # Libby's SPA often never reaches networkidle; the player still loads
                     time.sleep(3)
                     filename = f"15_after_open_audiobook_button_{book_folder_name.replace(' ', '_')}.png"
-                    screenshot_path = os.path.join(config['DOWNLOAD_DIRECTORY'], filename)
-                    page.screenshot(path=screenshot_path)
+                    save_debug_screenshot(page, filename)
     
                 except PlaywrightTimeoutError as e:
                     print(f"Error: Timed out while opening the selected audiobook on the shelf: {e}")

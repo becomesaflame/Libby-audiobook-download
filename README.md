@@ -170,6 +170,8 @@ A short download is left checked out so the next run can retry. If the files ver
 
 An empty shelf (no loans and no holds) is a normal shelf, not an error. Search, borrow, and hold do not require a shelf tile to exist. The library card is logged as its last 4 digits only. The log line for the PIN is `PIN: set`.
 
+Catalog search opens `https://libbyapp.com/search/<library>/search/query-<text>/format-audiobook/page-1` when the library slug is known, so a second title does not depend on the search box still being on screen. Results are read only after the loading spinner is gone and a search-results container (or Libby's own no-results text) is visible. A timeout or a still-loading page is a retry, not "not owned," and does not start the 30-day clock. Diagnostic screenshots (`01_initial_load.png` and the rest) go to `./debug`, not the audiobooks folder.
+
 State is `libby_sync_state.json` next to the script (gitignored). It is rewritten after each title, so a killed run can be started again. Exit codes: `0` every title was handled, `1` one or more titles failed or Libby sign-in did not finish, `2` config is incomplete, `3` Goodreads could not be read.
 
 The browser stays visible (`headless` is still false). Cron or systemd has to run inside a graphical session that can open Chrome, for example a user service on a logged-in desktop:

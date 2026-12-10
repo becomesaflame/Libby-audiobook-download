@@ -8,8 +8,12 @@ from unittest.mock import patch
 import libby_download
 import libby_sync
 from libby_download import (
+    build_libby_search_url,
+    classify_search_readiness,
+    debug_screenshot_path,
     format_card_entry_log,
     format_pin_entry_log,
+    library_key_from_locations,
     mask_card_number,
     share_entrypoint_module,
     shelf_is_ready_from_signals,
@@ -142,6 +146,76 @@ class TestSyncConfigIdentity(unittest.TestCase):
         finally:
             libby_download.config = original_config
             libby_sync.ld = original_ld
+
+
+class TestSearchReadiness(unittest.TestCase):
+    def test_spinner_is_not_a_miss_even_if_tiles_exist(self):
+        self.assertEqual(
+            classify_search_readiness(
+                spinner_visible=True, has_results_container=False, result_tile_count=14,
+            ),
+            'loading',
+        )
+
+    def test_results_require_the_search_container(self):
+        self.assertEqual(
+            classify_search_readiness(
+                spinner_visible=False, has_results_container=True, result_tile_count=3,
+            ),
+            'results',
+        )
+        self.assertEqual(
+            classify_search_readiness(
+                spinner_visible=False, has_results_container=False, result_tile_count=14,
+            ),
+            'not_ready',
+        )
+
+    def test_explicit_no_results(self):
+        self.assertEqual(
+            classify_search_readiness(visible_text='No results for that search'),
+            'no_results',
+        )
+
+    def test_empty_container_without_copy_is_not_a_miss(self):
+        self.assertEqual(
+            classify_search_readiness(has_results_container=True, result_tile_count=0),
+            'not_ready',
+        )
+
+
+class TestSearchUrl(unittest.TestCase):
+    def test_library_query_and_audiobook_filter(self):
+        url = build_libby_search_url('The Hobbit', 'ottawa')
+        self.assertEqual(
+            url,
+            'https://libbyapp.com/search/ottawa/search/query-The%20Hobbit/format-audiobook/page-1',
+        )
+
+    def test_without_a_library_slug(self):
+        url = build_libby_search_url('Dune', '')
+        self.assertEqual(
+            url,
+            'https://libbyapp.com/search/query-Dune/format-audiobook/page-1',
+        )
+
+    def test_library_key_from_search_url(self):
+        key = library_key_from_locations(
+            'https://libbyapp.com/search/kcls/search/query-Dune/page-1',
+        )
+        self.assertEqual(key, 'kcls')
+
+    def test_library_key_from_shelf_link(self):
+        key = library_key_from_locations('', ['https://libbyapp.com/brooklyn/shelf'])
+        self.assertEqual(key, 'brooklyn')
+
+
+class TestDebugScreenshots(unittest.TestCase):
+    def test_numbered_shots_are_not_in_the_audiobooks_root(self):
+        path = debug_screenshot_path('01_initial_load.png')
+        self.assertEqual(path, os.path.join('debug', '01_initial_load.png'))
+        self.assertNotIn('audiobooks', path.replace('\\', '/'))
+        self.assertFalse(path.startswith('/mnt'))
 
 
 if __name__ == '__main__':

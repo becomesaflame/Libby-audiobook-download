@@ -554,6 +554,9 @@ def _sync_one_book(page, title, author, state, state_path, summary,
         save_sync_state(state, state_path)
         summary['placed'] += 1
         return
+    # Only a confirmed "library does not carry this" result starts the
+    # 30-day timer. failed, and not_found from a search that never settled,
+    # are recorded as errors and retried on the next run.
     if status == HOLD_NOT_OWNED:
         checked = _utc_now(now)
         _save_state_record(state, 'skipped', key, {
