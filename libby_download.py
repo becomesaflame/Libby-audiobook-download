@@ -1137,6 +1137,10 @@ def place_audiobook_hold(page, title, author=''):
     """Search Libby for an audiobook and place a hold.
 
     ``author`` disambiguates. Only audiobook-format results are eligible.
+    There is no operator prompt and no opt-in flag. Available now borrows
+    immediately. A carried but unavailable audiobook gets Place Hold
+    immediately. Libby's own circ-confirm-button is still clicked, because
+    that is how the site finishes Borrow and Place Hold.
 
     Handled cases, returned in ``status``:
     * ``placed`` — Place Hold was confirmed.
@@ -2751,11 +2755,12 @@ def download_playing_audiobook(page, book_download_dir, title_metadata, selected
     return part_count
 
 
-def run(sync=False):
+def run(sync=False, recheck_days=30):
     """Main function to execute the automation script.
 
     sync=True polls Goodreads and does not prompt. The interactive shelf
-    menu runs when sync is false.
+    menu runs when sync is false. recheck_days is how long to wait before
+    searching again for a title the library does not carry.
     """
     global config # Declare that we are using the global config variable
 
@@ -3084,7 +3089,7 @@ def run(sync=False):
 
             if sync:
                 from libby_sync import sync_goodreads_to_libby
-                return sync_goodreads_to_libby(page)
+                return sync_goodreads_to_libby(page, recheck_days=recheck_days)
 
             base_download_dir = config['DOWNLOAD_DIRECTORY']
             downloaded_this_session = []
@@ -3444,7 +3449,19 @@ def main(argv=None):
         help=(
             'Poll the configured Goodreads shelf, place Libby audiobook holds, '
             'download titles that are available or already borrowed, verify the '
-            'part files, and return the loans. Does not prompt. Safe to rerun.'
+            'part files, and return the loans. Borrows and holds with no prompt. '
+            'Does not ask before borrowing. Safe to rerun.'
+        ),
+    )
+    parser.add_argument(
+        '--recheck-days',
+        type=int,
+        default=None,
+        help=(
+            'Days to wait before searching again for a Want to Read title the '
+            'library does not carry. Default 30. LIBBY_RECHECK_DAYS is used '
+            'when this flag is omitted. Titles already held or borrowed are '
+            'not delayed.'
         ),
     )
     args = parser.parse_args(argv)
@@ -3454,7 +3471,13 @@ def main(argv=None):
     if args.list_goodreads:
         return cmd_list_goodreads()
     if args.sync:
-        code = run(sync=True)
+        from libby_sync import resolve_recheck_days
+        try:
+            recheck_days = resolve_recheck_days(args.recheck_days)
+        except ValueError as exc:
+            print(exc)
+            return 2
+        code = run(sync=True, recheck_days=recheck_days)
         return code if isinstance(code, int) else 1
     run()
     return 0

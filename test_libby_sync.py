@@ -1,18 +1,23 @@
 """Unit tests for Goodreads sync decisions, part checks, and state.
 
-Browser steps (search, borrow, download, return) are not run here.
+Browser steps are stubbed. Search, borrow, and return selectors are not driven.
 """
 import os
 import json
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
+from unittest.mock import patch
 
 import libby_download
 from libby_sync import (
+    _sync_one_book,
     book_sync_key,
     completed_download_still_present,
     decide_sync_action,
     load_sync_state,
+    not_owned_recheck_due,
+    resolve_recheck_days,
     save_sync_state,
     sync_config_problems,
     verify_book_parts,
@@ -112,11 +117,11 @@ class TestDecide(unittest.TestCase):
         action, _key, _payload = decide_sync_action('Dune', 'Frank Herbert', [], holds, self._state())
         self.assertEqual(action, 'borrow')
 
-    def test_not_owned_is_sticky(self):
+    def test_not_owned_without_timestamp_is_rechecked(self):
         key = book_sync_key('Dune', 'Frank Herbert')
         state = self._state(skipped={key: {'reason': 'not_owned'}})
         action, _key, _payload = decide_sync_action('Dune', 'Frank Herbert', [], [], state)
-        self.assertEqual(action, 'skip_not_owned')
+        self.assertEqual(action, 'place_hold')
 
     def test_two_loans_are_ambiguous(self):
         loans = [
@@ -171,6 +176,192 @@ class TestSyncConfig(unittest.TestCase):
         finally:
             libby_download.CONFIG_FILE = original
         self.assertEqual(code, 2)
+
+
+class TestRecheckInterval(unittest.TestCase):
+    def setUp(self):
+        self.now = datetime(2026, 12, 10, 12, 0, tzinfo=timezone.utc)
+        self.key = book_sync_key('Dune', 'Frank Herbert')
+
+    def _skipped(self, days_ago):
+        stamp = (self.now - timedelta(days=days_ago)).strftime('%Y-%m-%dT%H:%M:%SZ')
+        return {'reason': 'not_owned', 'last_checked': stamp}
+
+    def test_not_rechecked_within_30_days(self):
+        state = {'completed': {}, 'holds': {}, 'skipped': {self.key: self._skipped(29)}, 'errors': {}}
+        action, _key, _payload = decide_sync_action(
+            'Dune', 'Frank Herbert', [], [], state, recheck_days=30, now=self.now,
+        )
+        self.assertEqual(action, 'skip_not_owned')
+        self.assertFalse(not_owned_recheck_due(self._skipped(29), now=self.now, recheck_days=30))
+
+    def test_rechecked_after_30_days(self):
+        state = {'completed': {}, 'holds': {}, 'skipped': {self.key: self._skipped(30)}, 'errors': {}}
+        action, _key, _payload = decide_sync_action(
+            'Dune', 'Frank Herbert', [], [], state, recheck_days=30, now=self.now,
+        )
+        self.assertEqual(action, 'place_hold')
+        self.assertTrue(not_owned_recheck_due(self._skipped(30), now=self.now, recheck_days=30))
+
+    def test_shelf_loan_is_not_blocked_by_a_recent_not_owned_note(self):
+        state = {'completed': {}, 'holds': {}, 'skipped': {self.key: self._skipped(1)}, 'errors': {}}
+        loans = [{'title': 'Dune', 'author': 'Frank Herbert'}]
+        action, _key, _payload = decide_sync_action(
+            'Dune', 'Frank Herbert', loans, [], state, now=self.now,
+        )
+        self.assertEqual(action, 'download')
+
+    def test_waiting_hold_is_not_placed_again(self):
+        state = {'completed': {}, 'holds': {}, 'skipped': {self.key: self._skipped(40)}, 'errors': {}}
+        holds = [{'title': 'Dune', 'author': 'Frank Herbert', 'status': 'You are number 4', 'ready': False}]
+        action, _key, _payload = decide_sync_action(
+            'Dune', 'Frank Herbert', [], holds, state, now=self.now,
+        )
+        self.assertEqual(action, 'waiting')
+
+    def test_cli_beats_env(self):
+        self.assertEqual(resolve_recheck_days(7, environ={'LIBBY_RECHECK_DAYS': '14'}), 7)
+
+    def test_env_default(self):
+        self.assertEqual(resolve_recheck_days(None, environ={}), 30)
+        self.assertEqual(resolve_recheck_days(None, environ={'LIBBY_RECHECK_DAYS': '14'}), 14)
+
+    def test_negative_rejected(self):
+        with self.assertRaises(ValueError):
+            resolve_recheck_days(-1, environ={})
+
+
+def _summary():
+    return {
+        'skip_done': 0, 'waiting': 0, 'placed': 0, 'downloaded': 0,
+        'returned': 0, 'not_owned': 0, 'failed': 0,
+    }
+
+
+class TestSyncLoopHoldAndBorrow(unittest.TestCase):
+    """The sync loop borrows, holds, or remembers not-owned. No browser."""
+
+    def setUp(self):
+        self.now = datetime(2026, 12, 10, 12, 0, tzinfo=timezone.utc)
+        self.key = book_sync_key('Dune', 'Frank Herbert')
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.state_path = os.path.join(self._tmpdir.name, 'state.json')
+
+    def tearDown(self):
+        self._tmpdir.cleanup()
+
+    def _state(self, **kwargs):
+        state = {'version': 1, 'completed': {}, 'holds': {}, 'skipped': {}, 'errors': {}}
+        state.update(kwargs)
+        return state
+
+    def _run(self, state, place_result=None, loans=None, holds=None, download_ok=True):
+        loans = loans if loans is not None else []
+        holds = holds if holds is not None else []
+        summary = _summary()
+        download = {
+            'ok': download_ok,
+            'path': '/books/Herbert, Frank/Dune',
+            'detail': '12 parts' if download_ok else 'missing parts',
+            'parts': 12 if download_ok else 0,
+            'title': 'Dune',
+            'author': 'Frank Herbert',
+        }
+        with patch('libby_sync.navigate_to_shelf', return_value=True), \
+                patch('libby_sync._loan_entries', return_value=loans), \
+                patch('libby_sync._collect_hold_entries', return_value=holds), \
+                patch('libby_sync.place_audiobook_hold', return_value=place_result) as place, \
+                patch('libby_sync.download_loan_for_sync', return_value=download) as download_fn, \
+                patch('libby_sync.return_audiobook_loan', return_value=True) as return_fn, \
+                patch('libby_sync.borrow_audiobook_hold', return_value=True) as borrow_fn:
+            _sync_one_book(
+                page=object(),
+                title='Dune',
+                author='Frank Herbert',
+                state=state,
+                state_path=self.state_path,
+                summary=summary,
+                recheck_days=30,
+                now=self.now,
+            )
+        return summary, place, download_fn, return_fn, borrow_fn
+
+    def test_not_carried_is_not_searched_again_within_30_days(self):
+        stamp = (self.now - timedelta(days=10)).strftime('%Y-%m-%dT%H:%M:%SZ')
+        state = self._state(skipped={
+            self.key: {'reason': 'not_owned', 'last_checked': stamp, 'title': 'Dune'},
+        })
+        summary, place, _download, _return_fn, _borrow = self._run(state)
+        self.assertEqual(summary['not_owned'], 1)
+        place.assert_not_called()
+        self.assertEqual(state['skipped'][self.key]['last_checked'], stamp)
+
+    def test_recheck_places_a_hold_when_the_library_now_carries_it(self):
+        stamp = (self.now - timedelta(days=31)).strftime('%Y-%m-%dT%H:%M:%SZ')
+        state = self._state(skipped={
+            self.key: {'reason': 'not_owned', 'last_checked': stamp},
+        })
+        summary, place, download_fn, _return_fn, _borrow = self._run(state, place_result={
+            'status': 'placed', 'title': 'Dune', 'author': 'Frank Herbert', 'detail': '',
+        })
+        place.assert_called_once()
+        download_fn.assert_not_called()
+        self.assertEqual(summary['placed'], 1)
+        self.assertNotIn(self.key, state['skipped'])
+        self.assertEqual(state['holds'][self.key]['status'], 'placed')
+
+    def test_recheck_borrows_immediately_when_available(self):
+        stamp = (self.now - timedelta(days=31)).strftime('%Y-%m-%dT%H:%M:%SZ')
+        state = self._state(skipped={
+            self.key: {'reason': 'not_owned', 'last_checked': stamp},
+        })
+        summary, place, download_fn, return_fn, _borrow = self._run(state, place_result={
+            'status': 'borrowed', 'title': 'Dune', 'author': 'Frank Herbert', 'detail': '',
+        })
+        place.assert_called_once()
+        download_fn.assert_called_once()
+        return_fn.assert_called_once()
+        self.assertEqual(summary['downloaded'], 1)
+        self.assertEqual(summary['returned'], 1)
+        self.assertNotIn(self.key, state['skipped'])
+        self.assertTrue(state['completed'][self.key]['verified'])
+        self.assertTrue(state['completed'][self.key]['returned'])
+
+    def test_fresh_not_owned_records_last_checked(self):
+        state = self._state()
+        summary, _place, _download, _return_fn, _borrow = self._run(state, place_result={
+            'status': 'not_owned', 'title': 'Dune', 'author': 'Frank Herbert', 'detail': 'Notify Me',
+        })
+        self.assertEqual(summary['not_owned'], 1)
+        self.assertEqual(state['skipped'][self.key]['reason'], 'not_owned')
+        self.assertEqual(state['skipped'][self.key]['last_checked'], '2026-12-10T12:00:00Z')
+        loaded = load_sync_state(self.state_path)
+        self.assertEqual(loaded['skipped'][self.key]['last_checked'], '2026-12-10T12:00:00Z')
+
+    def test_already_borrowed_does_not_place_a_hold(self):
+        state = self._state()
+        summary, place, download_fn, _return_fn, borrow_fn = self._run(
+            state, loans=[{'title': 'Dune', 'author': 'Frank Herbert'}],
+        )
+        place.assert_not_called()
+        borrow_fn.assert_not_called()
+        download_fn.assert_called_once()
+        self.assertEqual(summary['downloaded'], 1)
+
+    def test_waiting_hold_does_not_place_another(self):
+        state = self._state()
+        summary, place, download_fn, _return_fn, borrow_fn = self._run(
+            state,
+            holds=[{
+                'title': 'Dune', 'author': 'Frank Herbert',
+                'status': 'You are number 4', 'ready': False, 'index': 0,
+            }],
+        )
+        place.assert_not_called()
+        borrow_fn.assert_not_called()
+        download_fn.assert_not_called()
+        self.assertEqual(summary['waiting'], 1)
+        self.assertEqual(state['holds'][self.key]['status'], 'You are number 4')
 
 
 if __name__ == '__main__':

@@ -10,6 +10,7 @@ import json
 import os
 import re
 import time
+from datetime import datetime, timedelta, timezone
 
 import libby_download as ld
 from libby_download import (
@@ -46,10 +47,81 @@ from libby_download import (
 
 SYNC_STATE_FILE = 'libby_sync_state.json'
 PART_FILE_RE = re.compile(r'^Part_(\d+)\.mp3$', re.IGNORECASE)
+DEFAULT_RECHECK_DAYS = 30
 
 
-def _utc_now():
-    return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+def _utc_now(now=None):
+    """UTC timestamp. ``now`` may be a datetime or an already formatted string."""
+    if now is None:
+        return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+    if isinstance(now, datetime):
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=timezone.utc)
+        return now.astimezone(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+    return str(now)
+
+
+def parse_utc_stamp(stamp):
+    """Parse a ``YYYY-MM-DDTHH:MM:SSZ`` stamp. Returns None when it is unusable."""
+    text = str(stamp or '').strip()
+    if text.endswith('Z'):
+        text = text[:-1]
+    if not text:
+        return None
+    try:
+        parsed = datetime.strptime(text, '%Y-%m-%dT%H:%M:%S')
+    except ValueError:
+        return None
+    return parsed.replace(tzinfo=timezone.utc)
+
+
+def resolve_recheck_days(cli_value=None, environ=None):
+    """Days to wait before searching again for a title the library does not carry.
+
+    ``--recheck-days`` wins, then ``LIBBY_RECHECK_DAYS``, then 30.
+    """
+    if cli_value is not None and str(cli_value).strip() != '':
+        raw = cli_value
+        source = '--recheck-days'
+    else:
+        env = os.environ if environ is None else environ
+        raw = env.get('LIBBY_RECHECK_DAYS', '')
+        source = 'LIBBY_RECHECK_DAYS'
+        if not str(raw).strip():
+            return DEFAULT_RECHECK_DAYS
+    try:
+        days = int(raw)
+    except (TypeError, ValueError):
+        raise ValueError(f'{source} must be a whole number of days (got {raw!r}).')
+    if days < 0:
+        raise ValueError(f'{source} must be zero or greater (got {days}).')
+    return days
+
+
+def not_owned_recheck_due(record, now=None, recheck_days=DEFAULT_RECHECK_DAYS):
+    """True when a not-owned title should be searched again.
+
+    A missing or unreadable ``last_checked`` is due, so an older state file
+    does not skip the title forever. ``recheck_days`` of 0 is always due.
+    """
+    if not record or record.get('reason') != 'not_owned':
+        return True
+    last = parse_utc_stamp(record.get('last_checked') or '')
+    if last is None:
+        return True
+    if isinstance(now, datetime):
+        current = now if now.tzinfo else now.replace(tzinfo=timezone.utc)
+    elif now:
+        current = parse_utc_stamp(now) or datetime.now(timezone.utc)
+    else:
+        current = datetime.now(timezone.utc)
+    return (current - last) >= timedelta(days=int(recheck_days))
+
+
+def _clear_not_owned(state, key):
+    skipped = state.get('skipped')
+    if isinstance(skipped, dict):
+        skipped.pop(key, None)
 
 
 def book_sync_key(title, author=''):
@@ -115,11 +187,13 @@ def save_sync_state(state, path=None):
     os.replace(temporary, path)
 
 
-def decide_sync_action(title, author, loans, holds, state):
+def decide_sync_action(title, author, loans, holds, state, recheck_days=DEFAULT_RECHECK_DAYS, now=None):
     """Choose the next step for one Goodreads title. Pure: no browser writes.
 
     ``loans`` and ``holds`` are dicts with title, author, and (for holds) status/ready.
-    Returns ``(action, key, payload)``.
+    A title already borrowed or already on hold is not searched again.
+    A title the library does not carry is skipped until ``recheck_days`` after
+    ``last_checked`` (default 30). Returns ``(action, key, payload)``.
     """
     key = book_sync_key(title, author)
     done = (state.get('completed') or {}).get(key)
@@ -127,9 +201,8 @@ def decide_sync_action(title, author, loans, holds, state):
         if done.get('returned'):
             return 'skip_done', key, done
         return 'return_only', key, done
-    skipped = (state.get('skipped') or {}).get(key) or {}
-    if skipped.get('reason') == 'not_owned':
-        return 'skip_not_owned', key, skipped
+    # Shelf beats a previous not-owned note: if Libby already has the title,
+    # borrow or leave the existing hold. Do not place a second one.
     loan_hits = matching_entries(loans, title, author)
     if len(loan_hits) > 1:
         return 'ambiguous_shelf', key, loan_hits
@@ -143,6 +216,11 @@ def decide_sync_action(title, author, loans, holds, state):
         if hold.get('ready') or hold_is_ready(hold.get('status', '')):
             return 'borrow', key, hold
         return 'waiting', key, hold
+    skipped = (state.get('skipped') or {}).get(key) or {}
+    if skipped.get('reason') == 'not_owned' and not not_owned_recheck_due(
+        skipped, now=now, recheck_days=recheck_days,
+    ):
+        return 'skip_not_owned', key, skipped
     return 'place_hold', key, None
 
 
@@ -337,7 +415,8 @@ def _finish_verified_download(page, state, key, download, title, author, summary
         )
 
 
-def _sync_one_book(page, title, author, state, state_path, summary):
+def _sync_one_book(page, title, author, state, state_path, summary,
+                   recheck_days=DEFAULT_RECHECK_DAYS, now=None):
     if not navigate_to_shelf(page):
         raise RuntimeError('could not open the Libby shelf')
     key = book_sync_key(title, author)
@@ -350,14 +429,20 @@ def _sync_one_book(page, title, author, state, state_path, summary):
         state.setdefault('completed', {})[key] = done
     loans = _loan_entries(page)
     holds = _collect_hold_entries(page)
-    action, key, payload = decide_sync_action(title, author, loans, holds, state)
+    action, key, payload = decide_sync_action(
+        title, author, loans, holds, state, recheck_days=recheck_days, now=now,
+    )
     print(f"\n[{action}] {title}" + (f" — {author}" if author else ""))
 
     if action == 'skip_done':
         summary['skip_done'] += 1
         return
     if action == 'skip_not_owned':
-        print("  Skipping: marked not owned by the library. Delete that entry in the state file to retry.")
+        last = (payload or {}).get('last_checked') or 'unknown'
+        print(
+            f"  Library did not carry this title at last check ({last}). "
+            f"It will be searched again after {recheck_days} day(s)."
+        )
         summary['not_owned'] += 1
         return
     if action == 'waiting':
@@ -397,6 +482,7 @@ def _sync_one_book(page, title, author, state, state_path, summary):
             summary['failed'] += 1
         return
     if action == 'download':
+        _clear_not_owned(state, key)
         download = download_loan_for_sync(page, title, author)
         _finish_verified_download(page, state, key, download, title, author, summary, state_path)
         return
@@ -414,6 +500,7 @@ def _sync_one_book(page, title, author, state, state_path, summary):
             return
         tile = audiobook_hold_tiles(page).nth(fresh[0]['index'])
         borrowed_title = fresh[0].get('title') or title
+        _clear_not_owned(state, key)
         if not borrow_audiobook_hold(page, tile, borrowed_title):
             _save_state_record(state, 'errors', key, {
                 'title': title, 'author': author,
@@ -439,6 +526,8 @@ def _sync_one_book(page, title, author, state, state_path, summary):
     matched_title = result.get('title') or title
     matched_author = result.get('author') or author
     if status == HOLD_BORROWED:
+        # Available now: borrow was already clicked. No operator prompt.
+        _clear_not_owned(state, key)
         download = download_loan_for_sync(
             page, matched_title, matched_author, opened_from_borrow_success=True,
         )
@@ -447,12 +536,14 @@ def _sync_one_book(page, title, author, state, state_path, summary):
         )
         return
     if status == HOLD_ALREADY_BORROWED:
+        _clear_not_owned(state, key)
         download = download_loan_for_sync(page, matched_title, matched_author)
         _finish_verified_download(
             page, state, key, download, matched_title, matched_author, summary, state_path,
         )
         return
     if status in (HOLD_PLACED, HOLD_ALREADY_ON_HOLD):
+        _clear_not_owned(state, key)
         _save_state_record(state, 'holds', key, {
             'title': matched_title,
             'author': matched_author,
@@ -464,13 +555,19 @@ def _sync_one_book(page, title, author, state, state_path, summary):
         summary['placed'] += 1
         return
     if status == HOLD_NOT_OWNED:
+        checked = _utc_now(now)
         _save_state_record(state, 'skipped', key, {
             'title': matched_title,
             'author': matched_author,
             'reason': 'not_owned',
             'detail': result.get('detail') or '',
-            'updated_at': _utc_now(),
+            'last_checked': checked,
+            'updated_at': checked,
         }, state_path)
+        print(
+            f"  Library does not carry '{matched_title}'. "
+            f"Next search after {recheck_days} day(s) ({checked})."
+        )
         summary['not_owned'] += 1
         return
     _save_state_record(state, 'errors', key, {
@@ -482,7 +579,7 @@ def _sync_one_book(page, title, author, state, state_path, summary):
     summary['failed'] += 1
 
 
-def sync_goodreads_to_libby(page, state_path=None):
+def sync_goodreads_to_libby(page, state_path=None, recheck_days=DEFAULT_RECHECK_DAYS):
     """Poll Goodreads, place holds, download ready audiobooks, return them.
 
     Safe to rerun. Per-title failures are recorded and the loop continues.
@@ -524,7 +621,9 @@ def sync_goodreads_to_libby(page, state_path=None):
         if not title:
             continue
         try:
-            _sync_one_book(page, title, author, state, state_path, summary)
+            _sync_one_book(
+                page, title, author, state, state_path, summary, recheck_days=recheck_days,
+            )
         except Exception as exc:
             print(f"  Failed on '{title}': {exc}")
             key = book_sync_key(title, author)

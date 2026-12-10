@@ -127,10 +127,10 @@ Exit codes for that command: `0` the profile count was met, `2` config missing o
 
 | Result | What happened |
 | --- | --- |
-| `placed` | Place Hold was confirmed. |
-| `already_on_hold` / `already_borrowed` | Nothing was clicked. |
+| `placed` | Place Hold was clicked. Libby's own confirm button is clicked too. There is no prompt. |
+| `already_on_hold` / `already_borrowed` | Nothing was clicked. A duplicate hold is not placed. |
 | `not_owned` | This library does not offer that audiobook. |
-| `borrowed` | The copy was available now, so the script borrowed it instead of placing a hold. |
+| `borrowed` | The copy was available now, so the script borrowed it immediately. There is no prompt and no opt-in flag. |
 | `not_found` / `ambiguous` | No single audiobook match. No hold is placed. |
 
 There is no separate command for this yet; the sync flow calls it. The search box, audiobook filter, and Place Hold / Borrow controls are marked `LIVE TEST` in `libby_download.py`. They follow the same tile and `button.circ-confirm-button` patterns as shelf borrows, and still need a pass against a signed-in Libby session.
@@ -157,14 +157,16 @@ With no flags the script is unchanged: it signs in and asks which shelf audioboo
 "GOODREADS_METHOD": "widget"
 ```
 
-Then, for each Want to Read title:
+Then, for each Want to Read title, with no prompt and no confirm flag:
 
 1. Skip it when the state file says it was downloaded, the part files are still in the Libation-style folder, and the loan was returned.
-2. Skip it when it is already on the Libby shelf as a waiting hold, or already marked not owned by the library.
-3. Otherwise search Libby and place an audiobook hold.
-4. When a hold is ready, or the title is available now, or it is already borrowed: borrow if needed, run the usual part download, check that `Part_01.mp3` and the rest of the parts are contiguous, then return the loan.
+2. If it is already borrowed, download it (when the files are not already verified) and return the loan. Do not place another hold.
+3. If it is already on hold and still waiting, leave that hold. Do not place a duplicate.
+4. If the hold is ready, or the search shows the audiobook is available now, borrow it immediately and then download and return it.
+5. If the library carries it but it is not available, place a hold immediately.
+6. If the library does not carry it, record `last_checked` in `libby_sync_state.json` and do not search that title again until `--recheck-days` (default 30, or `LIBBY_RECHECK_DAYS` when the flag is omitted). The next search borrows it if it is available, or places a hold if it is carried but unavailable.
 
-A short download is left checked out so the next run can retry. If the files verify but the return fails, the next run only retries the return. `not_owned` stays skipped until that entry is removed from the state file.
+A short download is left checked out so the next run can retry. If the files verify but the return fails, the next run only retries the return. A not-carried title is not skipped forever: after the recheck interval it is searched again. There is no dry-run and no "ask before borrowing" switch. Libby's own Borrow / Place Hold confirm button is still clicked, because that is how the site completes the action.
 
 State is `libby_sync_state.json` next to the script (gitignored). It is rewritten after each title, so a killed run can be started again. Exit codes: `0` every title was handled, `1` one or more titles failed or Libby sign-in did not finish, `2` config is incomplete, `3` Goodreads could not be read.
 
