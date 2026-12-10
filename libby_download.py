@@ -1395,7 +1395,8 @@ def _settle(page):
     time.sleep(2)
 
 
-def _confirm_circ_action(page, verb, loan_limit=None, max_continue=3, max_try_again=2):
+def _confirm_circ_action(page, verb, loan_limit=None, max_continue=3, max_try_again=2,
+                         max_setup_waits=240):
     """Finish Libby's borrow/hold sheet. Returns CIRC_CONFIRMED, CIRC_NO_CONFIRM or CIRC_LOAN_CAP.
 
     Clicks through the partner-library "Checking" screen (Continue) and
@@ -1406,6 +1407,7 @@ def _confirm_circ_action(page, verb, loan_limit=None, max_continue=3, max_try_ag
     confirm = page.locator('button.circ-confirm-button')
     continues = 0
     retries = 0
+    setup_waits = 0
     deadline = time.time() + PLAYWRIGHT_TIMEOUT_MS / 1000.0
     while time.time() < deadline:
         try:
@@ -1451,9 +1453,24 @@ def _confirm_circ_action(page, verb, loan_limit=None, max_continue=3, max_try_ag
             _settle(page)
             deadline = time.time() + PLAYWRIGHT_TIMEOUT_MS / 1000.0
             continue
+        if setup_waits < max_setup_waits and circ_setup_in_progress(page):
+            # After Continue, Libby creates the partner card ("Setting up your
+            # access at CW MARS…"); that takes longer than one timeout.
+            setup_waits += 1
+            if setup_waits == 1:
+                print("  Libby is setting up access at the partner library; waiting...")
+            deadline = max(deadline, time.time() + 5)
         time.sleep(0.5)
     print(f"  (No {verb} confirm button appeared.)")
     return CIRC_NO_CONFIRM
+
+
+def circ_setup_in_progress(page):
+    try:
+        text = normalize_text(page.locator('body').inner_text(timeout=2000)).lower()
+    except Exception:
+        return False
+    return 'setting up your access' in text
 
 
 def retry_after_circ_error(page, verb, attempts_left):

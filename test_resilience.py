@@ -353,6 +353,26 @@ class TestCircScreens(unittest.TestCase):
         self.assertTrue(any('interview-answer' in c for c in page.clicks))
         self.assertTrue(any('circ-confirm-button' in c for c in page.clicks))
 
+    def test_partner_access_setup_is_waited_out(self):
+        page = CircPage('setup')
+        ticks = {'n': 0}
+
+        def body_text():
+            ticks['n'] += 1
+            if ticks['n'] > 30:
+                page.screen = 'confirm'
+            return 'Setting up your access at CW MARS…' if page.screen == 'setup' else 'Borrowing 3 of 10 loans'
+
+        page.body_text = body_text
+        clock = {'t': 0.0}
+
+        def fake_time():
+            clock["t"] += 1.0  # time moves on; setup outlasts one 15s timeout
+            return clock['t']
+
+        with patch('libby_download.time.time', fake_time):
+            self.assertEqual(ld._confirm_circ_action(page, 'borrow'), ld.CIRC_CONFIRMED)
+
     def test_try_again_after_error(self):
         page = CircPage('error')
         self.assertEqual(ld._confirm_circ_action(page, 'borrow'), ld.CIRC_CONFIRMED)
