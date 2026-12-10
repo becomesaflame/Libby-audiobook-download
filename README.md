@@ -127,10 +127,10 @@ Exit codes for that command: `0` the profile count was met, `2` config missing o
 
 | Result | What happened |
 | --- | --- |
-| `placed` | Place Hold was confirmed. |
-| `already_on_hold` / `already_borrowed` | Nothing was clicked. |
+| `placed` | Place Hold was clicked. Libby's own confirm button is clicked too. There is no prompt. |
+| `already_on_hold` / `already_borrowed` | Nothing was clicked. A duplicate hold is not placed. |
 | `not_owned` | This library does not offer that audiobook. |
-| `borrowed` | The copy was available now, so the script borrowed it instead of placing a hold. |
+| `borrowed` | The copy was available now, so the script borrowed it immediately. There is no prompt and no opt-in flag. |
 | `not_found` / `ambiguous` | No single audiobook match. No hold is placed. |
 
 There is no separate command for this yet; the sync flow calls it. The search box, audiobook filter, and Place Hold / Borrow controls are marked `LIVE TEST` in `libby_download.py`. They follow the same tile and `button.circ-confirm-button` patterns as shelf borrows, and still need a pass against a signed-in Libby session.
@@ -140,6 +140,47 @@ There is no separate command for this yet; the sync flow calls it. The search bo
 `return_audiobook_loan(page, title, author)` goes shelf → the matching audiobook loan → Return → the same confirm button borrow uses. It returns true when Libby says the title was returned or the loan tile is gone. Two loans that both match are left alone.
 
 The Return link and the overflow menu that sometimes hides it are marked `LIVE TEST`.
+
+## Sync Goodreads to Libby
+
+```bash
+python libby_download.py --sync
+```
+
+With no flags the script is unchanged: it signs in and asks which shelf audiobook to download.
+
+`--sync` does not prompt. It needs one interactive run first so `libby_config.json` contains the card, PIN, library choice, card-usage choice, and download directory, plus:
+
+```json
+"GOODREADS_USER_ID": "12345678",
+"GOODREADS_SHELF": "to-read",
+"GOODREADS_METHOD": "widget"
+```
+
+Then, for each Want to Read title, with no prompt and no confirm flag:
+
+1. Skip it when the state file says it was downloaded, the part files are still in the Libation-style folder, and the loan was returned.
+2. If it is already borrowed, download it (when the files are not already verified) and return the loan. Do not place another hold.
+3. If it is already on hold and still waiting, leave that hold. Do not place a duplicate.
+4. If the hold is ready, or the search shows the audiobook is available now, borrow it immediately and then download and return it.
+5. If the library carries it but it is not available, place a hold immediately.
+6. If the library does not carry it, record `last_checked` in `libby_sync_state.json` and do not search that title again until `--recheck-days` (default 30, or `LIBBY_RECHECK_DAYS` when the flag is omitted). The next search borrows it if it is available, or places a hold if it is carried but unavailable.
+
+A short download is left checked out so the next run can retry. If the files verify but the return fails, the next run only retries the return. A not-carried title is not skipped forever: after the recheck interval it is searched again. There is no dry-run and no "ask before borrowing" switch. Libby's own Borrow / Place Hold confirm button is still clicked, because that is how the site completes the action.
+
+State is `libby_sync_state.json` next to the script (gitignored). It is rewritten after each title, so a killed run can be started again. Exit codes: `0` every title was handled, `1` one or more titles failed or Libby sign-in did not finish, `2` config is incomplete, `3` Goodreads could not be read.
+
+The browser stays visible (`headless` is still false). Cron or systemd has to run inside a graphical session that can open Chrome, for example a user service on a logged-in desktop:
+
+```ini
+# ~/.config/systemd/user/libby-goodreads-sync.service
+[Service]
+Type=oneshot
+WorkingDirectory=/path/to/Libby-audiobook-download
+ExecStart=/path/to/python libby_download.py --sync
+```
+
+Search, hold, borrow-from-the-title-page, and return selectors are still marked `LIVE TEST`. The decision logic, part-file check, and state file are covered by unit tests.
 
 ## Troubleshooting & Debugging
 
