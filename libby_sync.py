@@ -17,6 +17,7 @@ from libby_download import (
     HOLD_ALREADY_BORROWED,
     HOLD_ALREADY_ON_HOLD,
     HOLD_BORROWED,
+    HOLD_DEFERRED,
     HOLD_NOT_OWNED,
     HOLD_PLACED,
     PlaywrightTimeoutError,
@@ -29,6 +30,9 @@ from libby_download import (
     build_book_download_dir,
     click_open_audiobook,
     collect_shelf_audiobook_holds,
+    count_shelf_loans,
+    loan_limit_from_config,
+    page_is_alive,
     display_name_to_file_as,
     download_cover_image,
     download_playing_audiobook,
@@ -292,7 +296,25 @@ def _download_result(ok, path, detail, parts=0, title='', author=''):
     }
 
 
-def download_loan_for_sync(page, title, author, opened_from_borrow_success=False):
+def download_loan_for_sync(page, title, author, opened_from_borrow_success=False, attempts=2):
+    """Download one loan, retrying once from the shelf when parts are missing.
+
+    A retry reopens the player from the shelf loan tile. Part files already
+    on disk are kept (same-size parts are skipped), so a retry only has to
+    fill the gaps.
+    """
+    result = _download_loan_once(page, title, author, opened_from_borrow_success)
+    attempt = 1
+    while not result.get('ok') and attempt < attempts and page_is_alive(page):
+        attempt += 1
+        print(f"  Download not complete ({result.get('detail')}); retrying from the shelf ({attempt}/{attempts}).")
+        retry = _download_loan_once(page, title, author, False)
+        if retry.get('ok') or retry.get('path') or not result.get('path'):
+            result = retry
+    return result
+
+
+def _download_loan_once(page, title, author, opened_from_borrow_success=False):
     """Open a borrowed audiobook, run the existing download, verify part files.
 
     Does not return the loan. Restores the audiobooks root on config.
@@ -342,6 +364,9 @@ def download_loan_for_sync(page, title, author, opened_from_borrow_success=False
     download_cover_image(title_metadata.get('cover_url'), book_dir)
     ld.config['DOWNLOAD_DIRECTORY'] = book_dir
     parts = 0
+    ld.reset_download_state()
+    ld.last_download_status['player_ready'] = False
+    ld.last_download_status['reached_end'] = False
     try:
         if not click_open_audiobook(page, tile=selected_tile):
             return _download_result(
@@ -359,6 +384,13 @@ def download_loan_for_sync(page, title, author, opened_from_borrow_success=False
     finally:
         ld.config['DOWNLOAD_DIRECTORY'] = base
     ok, detail = verify_book_parts(book_dir)
+    status = getattr(ld, 'last_download_status', {}) or {}
+    if ok and not status.get('player_ready'):
+        ok, detail = False, "player did not load (" + detail + " on disk)"
+    elif ok and not status.get('reached_end'):
+        # Contiguous parts are not proof of a whole book: the forward pass has
+        # to reach the last chapter before the loan is returned.
+        ok, detail = False, "forward pass stopped before the last chapter (" + detail + " on disk)"
     return _download_result(
         ok, book_dir, detail, parts=parts or 0,
         title=title_metadata.get('title') or selected_title,
@@ -433,6 +465,13 @@ def _sync_one_book(page, title, author, state, state_path, summary,
         title, author, loans, holds, state, recheck_days=recheck_days, now=now,
     )
     print(f"\n[{action}] {title}" + (f" — {author}" if author else ""))
+    if action not in ('borrow', 'place_hold') and isinstance(state.get('deferred'), dict):
+        state['deferred'].pop(key, None)
+    loan_limit = loan_limit_from_config(getattr(ld, 'config', None))
+    loan_count = count_shelf_loans(page) if action in ('borrow', 'place_hold') else None
+    at_loan_cap = loan_count is not None and loan_count >= loan_limit
+    if loan_count is not None:
+        print(f"  Loans on shelf: {loan_count} of {loan_limit}.")
 
     if action == 'skip_done':
         summary['skip_done'] += 1
@@ -486,6 +525,10 @@ def _sync_one_book(page, title, author, state, state_path, summary,
         download = download_loan_for_sync(page, title, author)
         _finish_verified_download(page, state, key, download, title, author, summary, state_path)
         return
+    if action == 'borrow' and at_loan_cap:
+        print("  Hold is ready, but the loan limit is reached. Leaving it for a later pass.")
+        _record_deferred(state, key, title, author, 'ready hold; loan limit reached', state_path, summary)
+        return
     if action == 'borrow':
         if not navigate_to_shelf(page):
             raise RuntimeError('could not open the shelf to borrow')
@@ -521,7 +564,12 @@ def _sync_one_book(page, title, author, state, state_path, summary,
         summary['failed'] += 1
         return
 
-    result = place_audiobook_hold(page, title, author)
+    if at_loan_cap:
+        # Holds do not count against the loan limit, so a hold is still placed
+        # when the title is checked out. An available-now title is deferred.
+        result = place_audiobook_hold(page, title, author, allow_borrow=False)
+    else:
+        result = place_audiobook_hold(page, title, author)
     status = result.get('status')
     matched_title = result.get('title') or title
     matched_author = result.get('author') or author
@@ -542,6 +590,15 @@ def _sync_one_book(page, title, author, state, state_path, summary,
             page, state, key, download, matched_title, matched_author, summary, state_path,
         )
         return
+    if status == HOLD_DEFERRED:
+        _clear_not_owned(state, key)
+        _record_deferred(
+            state, key, result.get('title') or title, result.get('author') or author,
+            result.get('detail') or 'loan limit reached', state_path, summary,
+        )
+        return
+    if isinstance(state.get('deferred'), dict):
+        state['deferred'].pop(key, None)
     if status in (HOLD_PLACED, HOLD_ALREADY_ON_HOLD):
         _clear_not_owned(state, key)
         _save_state_record(state, 'holds', key, {
@@ -580,6 +637,20 @@ def _sync_one_book(page, title, author, state, state_path, summary,
         'updated_at': _utc_now(),
     }, state_path)
     summary['failed'] += 1
+
+
+def _record_deferred(state, key, title, author, detail, state_path, summary):
+    """Remember a borrow skipped for the loan limit. Retried on the next pass."""
+    state.setdefault('deferred', {})[key] = {
+        'title': title,
+        'author': author,
+        'reason': 'loan_limit',
+        'detail': detail,
+        'updated_at': _utc_now(),
+    }
+    state.setdefault('errors', {}).pop(key, None)
+    save_sync_state(state, state_path)
+    summary['deferred'] = summary.get('deferred', 0) + 1
 
 
 def _remember_library_key(state_path, key):
@@ -650,12 +721,17 @@ def adopt_runtime_config(config=None):
 
 
 def sync_goodreads_to_libby(page, state_path=None, recheck_days=DEFAULT_RECHECK_DAYS, config=None,
-                            limit=None):
+                            limit=None, session=None):
     """Poll Goodreads, place holds, download ready audiobooks, return them.
 
     Safe to rerun. Per-title failures are recorded and the loop continues.
     Returns 0 when every title was handled, 1 when any title failed, 3 when
-    Goodreads itself could not be read.
+    Goodreads itself could not be read, and 4 (EXIT_BROWSER_FAILED) when
+    Chrome closed and could not be relaunched.
+
+    ``session`` (a libby_download.BrowserSession) lets the loop relaunch a
+    closed browser and retry the title it was on, instead of failing every
+    remaining title against a dead page.
 
     ``config`` is the dict loaded by the process entry point. Pass it so a
     second import of libby_download cannot hide GOODREADS_USER_ID.
@@ -697,27 +773,59 @@ def sync_goodreads_to_libby(page, state_path=None, recheck_days=DEFAULT_RECHECK_
         'downloaded': 0,
         'returned': 0,
         'not_owned': 0,
+        'deferred': 0,
         'failed': 0,
     }
+    aborted = False
     for book in books:
         title = book.get('title') or ''
         author = book.get('author') or ''
         if not title:
             continue
-        try:
-            _sync_one_book(
-                page, title, author, state, state_path, summary, recheck_days=recheck_days,
-            )
-        except Exception as exc:
-            print(f"  Failed on '{title}': {exc}")
-            key = book_sync_key(title, author)
-            state.setdefault('errors', {})[key] = {
-                'title': title,
-                'author': author,
-                'detail': str(exc),
-                'updated_at': _utc_now(),
-            }
-            save_sync_state(state, state_path)
-            summary['failed'] += 1
+        retried = False
+        while True:
+            if session is not None:
+                page = session.page
+            before = dict(summary)
+            error = None
+            try:
+                _sync_one_book(
+                    page, title, author, state, state_path, summary, recheck_days=recheck_days,
+                )
+            except Exception as exc:
+                error = exc
+            if session is not None and not session.alive():
+                print(f"  Browser closed while working on '{title}'.")
+                if not session.relaunch():
+                    error = error or RuntimeError('browser closed')
+                    aborted = True
+                elif not retried:
+                    retried = True
+                    summary.clear()
+                    summary.update(before)
+                    print(f"  Retrying '{title}' in the new browser.")
+                    continue
+            if error is not None:
+                _record_book_error(state, state_path, summary, title, author, error)
+            break
+        if aborted:
+            print("Stopping this pass early: the browser could not be relaunched. "
+                  "The next pass will pick up the remaining titles.")
+            break
     print('Sync summary: ' + ', '.join(f'{name}={count}' for name, count in summary.items()))
+    if aborted:
+        return ld.EXIT_BROWSER_FAILED
     return 0 if summary['failed'] == 0 else 1
+
+
+def _record_book_error(state, state_path, summary, title, author, exc):
+    print(f"  Failed on '{title}': {ld.mask_secrets_in_text(str(exc))}")
+    key = book_sync_key(title, author)
+    state.setdefault('errors', {})[key] = {
+        'title': title,
+        'author': author,
+        'detail': ld.mask_secrets_in_text(str(exc)),
+        'updated_at': _utc_now(),
+    }
+    save_sync_state(state, state_path)
+    summary['failed'] += 1

@@ -85,6 +85,7 @@ active_downloads_count = 0
 _latest_libby_part_number_trigger = None # Global variable to store the last part number seen in a Libby URL
 _libby_url_template = None # Captured from first part trigger, used to construct URLs for missing parts
 _signed_spine_urls = {} # spine_index -> full signed Libby URL, captured from openbook data
+_sniffed_spine_urls = {} # part -> signed URL read from the player's manifest/JS responses
 _last_seen_part = 0 # Most recent part number triggered by Libby, in or out of order (used for gap detection)
 max_part_number_seen = 0 # Highest part number seen in ANY trigger, even out-of-order/unaccepted ones
 _trigger_seq = 0 # Bumped on every part trigger; lets seek probes wait for a FRESH trigger instead of reading stale state
@@ -111,7 +112,7 @@ def reset_download_state():
     global downloaded_parts, found_parts, max_part_number_found
     global active_downloads_count, _latest_libby_part_number_trigger
     global _libby_url_template, _signed_spine_urls, _last_seen_part
-    global max_part_number_seen, _trigger_seq, downloads_enabled
+    global max_part_number_seen, _trigger_seq, downloads_enabled, _sniffed_spine_urls
 
     downloaded_parts = set()
     found_parts = set()
@@ -120,6 +121,7 @@ def reset_download_state():
     _latest_libby_part_number_trigger = None
     _libby_url_template = None
     _signed_spine_urls = {}
+    _sniffed_spine_urls = {}
     _last_seen_part = 0
     max_part_number_seen = 0
     _trigger_seq = 0
@@ -339,9 +341,85 @@ def debug_screenshot_path(filename):
     return os.path.join(DEBUG_SCREENSHOT_DIR, os.path.basename(str(filename or 'screenshot.png')))
 
 
-def save_debug_screenshot(page, filename):
-    """Write a diagnostic screenshot under ./debug, not the audiobooks folder."""
+# --- Secrets on screen -------------------------------------------------------
+# Libby prints the full library card number on the borrow / hold / partner
+# "Checking" screens and in the card field during sign-in. Screenshots of those
+# screens are skipped and saved HTML has the number masked to ****1234.
+
+def _card_secrets(cfg=None):
+    cfg = config if cfg is None else cfg
+    card = str((cfg or {}).get('LIBRARY_CARD_NUMBER') or '').strip() if isinstance(cfg, dict) else ''
+    return [card] if len(card) >= 4 else []
+
+
+def mask_secrets_in_text(text, cfg=None):
+    """Replace the card number with ****<last4>. Other text is unchanged."""
+    if not text:
+        return text
+    for card in _card_secrets(cfg):
+        text = text.replace(card, mask_card_number(card))
+        spaced = ' '.join(card[i:i + 4] for i in range(0, len(card), 4))
+        if spaced != card:
+            text = text.replace(spaced, mask_card_number(card))
+    return text
+
+
+def text_shows_card_number(text, cfg=None):
+    if not text:
+        return False
+    for card in _card_secrets(cfg):
+        if card in text:
+            return True
+        spaced = ' '.join(card[i:i + 4] for i in range(0, len(card), 4))
+        if spaced in text:
+            return True
+    return False
+
+
+_INPUT_VALUES_JS = """() => Array.from(document.querySelectorAll('input, textarea')).map(
+    el => ({type: (el.type || '').toLowerCase(), value: el.value || ''}))"""
+
+
+def page_shows_secret(page, html=None, cfg=None):
+    """True when the page (or a frame) shows the card number or a filled PIN field.
+
+    Fails closed: if the page cannot be read, it is treated as showing a secret
+    so no screenshot is written.
+    """
     try:
+        if html is None:
+            html = page.content()
+        if text_shows_card_number(html, cfg):
+            return True
+        frames = list(getattr(page, 'frames', []) or [])
+        targets = frames if frames else [page]
+        for target in targets:
+            try:
+                values = target.evaluate(_INPUT_VALUES_JS) or []
+            except Exception:
+                continue
+            for item in values:
+                value = str(item.get('value') or '')
+                if not value:
+                    continue
+                if item.get('type') == 'password':
+                    return True
+                if text_shows_card_number(value, cfg) or text_shows_card_number(re.sub(r'\D', '', value), cfg):
+                    return True
+        return False
+    except Exception:
+        return True
+
+
+def save_debug_screenshot(page, filename):
+    """Write a diagnostic screenshot under ./debug, not the audiobooks folder.
+
+    Skipped when the screen shows the library card number or a filled PIN.
+    """
+    try:
+        if page_shows_secret(page):
+            print(f"  [debug] screenshot {filename} skipped: the screen shows the library card or PIN.")
+            return ''
         os.makedirs(DEBUG_SCREENSHOT_DIR, exist_ok=True)
         path = debug_screenshot_path(filename)
         page.screenshot(path=path)
@@ -353,21 +431,187 @@ def save_debug_screenshot(page, filename):
 
 def save_snapshot(page, name):
     """Save a full-page screenshot plus the page's and player iframe's HTML under
-    snapshots/, so element structure at each screen can be inspected offline."""
+    snapshots/, so element structure at each screen can be inspected offline.
+
+    The HTML always has the card number masked. The PNG is skipped when the
+    screen shows the card number or a filled PIN field.
+    """
     try:
         os.makedirs(SNAPSHOT_DIR, exist_ok=True)
         base = os.path.join(SNAPSHOT_DIR, f"{time.strftime('%Y%m%d-%H%M%S')}_{name}")
-        page.screenshot(path=f"{base}.png", full_page=True)
+        html = page.content()
+        secret = page_shows_secret(page, html=html)
+        if not secret:
+            page.screenshot(path=f"{base}.png", full_page=True)
         with open(f"{base}.html", 'w') as f:
-            f.write(page.content())
+            f.write(mask_secrets_in_text(html))
         for frame in page.frames:
             if 'listen.libbyapp.com' in frame.url:
                 with open(f"{base}_player_iframe.html", 'w') as f:
-                    f.write(frame.content())
+                    f.write(mask_secrets_in_text(frame.content()))
                 break
-        print(f"  [snapshot] saved {base}.(png|html)")
+        if secret:
+            print(f"  [snapshot] saved {base}.html (card masked; screenshot skipped because the screen shows the card)")
+        else:
+            print(f"  [snapshot] saved {base}.(png|html)")
     except Exception as e:
         print(f"  [snapshot] failed for {name}: {e}")
+
+
+# --- Browser health ------------------------------------------------------------
+CLOSED_TARGET_MARKERS = (
+    'target page, context or browser has been closed',
+    'browser has been closed',
+    'target closed',
+    'browser closed',
+    'connection closed',
+    'has been disconnected',
+)
+# Exit code for a pass that stopped because Chrome could not be relaunched.
+# run_live.sh retries anything other than 0/1 after 10 minutes.
+EXIT_BROWSER_FAILED = 4
+
+
+class LibbySignInError(RuntimeError):
+    """The sign-in walk did not reach the shelf."""
+
+
+def is_closed_target_error(exc):
+    text = str(exc or '').lower()
+    return any(marker in text for marker in CLOSED_TARGET_MARKERS)
+
+
+def page_is_alive(page):
+    """False when the page, its context, or the browser is gone."""
+    if page is None:
+        return False
+    try:
+        if page.is_closed():
+            return False
+    except Exception as exc:
+        return not is_closed_target_error(exc)
+    try:
+        browser = page.context.browser
+        if browser is not None and not browser.is_connected():
+            return False
+    except Exception as exc:
+        if is_closed_target_error(exc):
+            return False
+    try:
+        page.evaluate('1')
+    except Exception as exc:
+        # A navigation in flight also throws here; only a closed target counts.
+        if is_closed_target_error(exc):
+            return False
+    return True
+
+
+class BrowserSession:
+    """Owns the Chrome instance for a sync pass and can relaunch it.
+
+    ``launcher`` returns ``(browser, page)`` for a signed-in shelf page.
+    """
+
+    def __init__(self, launcher, max_attempts=3, max_relaunches=8, backoff_s=(15, 60), sleep=time.sleep):
+        self.launcher = launcher
+        self.max_attempts = max_attempts
+        self.max_relaunches = max_relaunches
+        self.backoff_s = tuple(backoff_s)
+        self.sleep = sleep
+        self.browser = None
+        self.page = None
+        self.relaunches = 0
+        self.gave_up = False
+
+    def start(self):
+        self.browser, self.page = self.launcher()
+        return self.page
+
+    def alive(self):
+        return page_is_alive(self.page)
+
+    def _close_quietly(self):
+        browser, self.browser, self.page = self.browser, None, None
+        if browser is not None:
+            try:
+                browser.close()
+            except Exception:
+                pass
+
+    def close(self):
+        self._close_quietly()
+
+    def relaunch(self):
+        """Replace a dead browser. Returns True with a new signed-in page.
+
+        Tries ``max_attempts`` times in a row. After ``max_relaunches`` in one
+        pass, or when every attempt fails, sets ``gave_up`` and returns False.
+        """
+        if self.relaunches >= self.max_relaunches:
+            print(f"  Browser relaunch limit reached ({self.max_relaunches} this pass); stopping the pass.")
+            self.gave_up = True
+            return False
+        self._close_quietly()
+        for attempt in range(1, self.max_attempts + 1):
+            try:
+                print(f"  Relaunching Chrome and signing in again (attempt {attempt}/{self.max_attempts})...")
+                self.start()
+                self.relaunches += 1
+                print("  Browser relaunched and signed in.")
+                return True
+            except Exception as exc:
+                print(f"  Relaunch attempt {attempt} failed: {mask_secrets_in_text(str(exc))}")
+                self._close_quietly()
+                if attempt < self.max_attempts:
+                    delay = self.backoff_s[min(attempt - 1, len(self.backoff_s) - 1)] if self.backoff_s else 0
+                    if delay:
+                        self.sleep(delay)
+        self.gave_up = True
+        print("  Chrome could not be relaunched; stopping the pass early.")
+        return False
+
+
+# --- Signed part URLs from the player's own traffic -------------------------------
+_SPINE_URL_RE = re.compile(
+    r'([^"\'\s\\<>()]*?Part(\d+)\.mp3\?cmpt=[A-Za-z0-9+/=%_-]+--[a-f0-9]+)',
+    re.IGNORECASE,
+)
+
+
+def extract_spine_urls(text, base_url=''):
+    """{part_number: absolute signed URL} for every PartNN.mp3?cmpt=… in text."""
+    found = {}
+    for match in _SPINE_URL_RE.finditer(text or ''):
+        raw = match.group(1).replace('\\/', '/')
+        try:
+            part = int(match.group(2))
+        except ValueError:
+            continue
+        url = urllib.parse.urljoin(base_url, raw) if base_url else raw
+        if url.startswith('http') and part not in found:
+            found[part] = url
+    return found
+
+
+def capture_spine_urls_from_response(response):
+    """Remember signed part URLs listed in the player's manifest/JS responses."""
+    try:
+        url = response.url
+        if 'listen.libbyapp.com' not in url or '.mp3' in url.lower():
+            return
+        ctype = (response.headers.get('content-type') or '').lower()
+        if not any(kind in ctype for kind in ('json', 'javascript', 'html', 'text')):
+            return
+        text = response.text()
+        if 'cmpt=' not in text:
+            return
+        found = extract_spine_urls(text[:8_000_000], base_url=url)
+        if found:
+            with active_downloads_lock:
+                for part, signed in found.items():
+                    _sniffed_spine_urls.setdefault(part, signed)
+    except Exception:
+        return
 
 
 # The Libby player's scrubber is the "seekometer": a horizontal tape that spans
@@ -931,31 +1175,27 @@ def borrow_audiobook_hold(page, tile, title):
     save_snapshot(page, "after_borrow_click")
 
     # Libby opens a borrow confirmation page (title "Borrow: …") with a
-    # .circ-confirm-button. Do NOT match :has-text("Borrow") broadly — the shelf
-    # behind still has a disabled "Ready to borrow!" whisperer that steals the hit.
-    confirm = page.locator('button.circ-confirm-button')
-    try:
-        confirm.first.wait_for(state='visible', timeout=PLAYWRIGHT_TIMEOUT_MS)
-        print("Confirming borrow...")
-        confirm.first.scroll_into_view_if_needed()
-        confirm.first.click(timeout=PLAYWRIGHT_TIMEOUT_MS)
-        try:
-            page.wait_for_load_state('networkidle', timeout=PLAYWRIGHT_TIMEOUT_MS)
-        except PlaywrightTimeoutError:
-            pass
-        time.sleep(2)
+    # .circ-confirm-button, sometimes after a partner-library "Checking" screen.
+    # Do NOT match :has-text("Borrow") broadly — the shelf behind still has a
+    # disabled "Ready to borrow!" whisperer that steals the hit.
+    confirmed = _confirm_circ_action(page, 'borrow')
+    if confirmed == CIRC_LOAN_CAP:
+        return False
+    if confirmed == CIRC_CONFIRMED:
         save_snapshot(page, "after_borrow_confirm")
-    except PlaywrightTimeoutError:
-        # Some flows may complete without a confirm sheet.
-        print("  (No borrow confirm button appeared; checking for loan directly.)")
-    except Exception as e:
-        print(f"  (Borrow confirm failed: {e})")
+    else:
+        print("  (Checking for the loan directly.)")
 
     print("Waiting for borrow to complete...")
     # Success page appears immediately; shelf tiles behind may stay stale for a while.
     wait_sec = min(45, PLAYWRIGHT_TIMEOUT_MS / 1000.0)
     deadline = time.time() + wait_sec
+    retries_left = 2
     while time.time() < deadline:
+        if retry_after_circ_error(page, 'borrow', retries_left):
+            retries_left -= 1
+            deadline = time.time() + wait_sec
+            continue
         if borrow_success_visible(page, title):
             print(f"Borrow succeeded: '{title}' (Open Audiobook on success page).")
             save_snapshot(page, "after_borrow_loan")
@@ -1052,30 +1292,187 @@ def _click_first_visible_selector(scope, selectors):
     return None
 
 
-def _confirm_circ_action(page, verb):
-    """Click button.circ-confirm-button when Libby asks to confirm a circ action.
+# Partner libraries (CW MARS, MVLC): Libby first shows a "Checking" screen,
+# "This title is at <partner>. You can borrow/request it with your <home> card!",
+# with a Continue answer button. The usual circ-confirm-button comes after it.
+PARTNER_CONTINUE_SELECTORS = (
+    'ul.interview-answers button.interview-answer-action:has-text("Continue")',  # verified live 2026-12-10
+    '.interview-answers button:has-text("Continue")',
+)
+# "Something didn't work." screen after a confirm, with Try Again / Keep Browsing / Go To Shelf.
+CIRC_TRY_AGAIN_SELECTORS = (
+    '.circ-exit-option button.circ-option-action:has-text("Try Again")',  # verified live 2026-12-10
+    'button.circ-option-action:has-text("Try Again")',
+)
+CIRC_ERROR_PHRASES = (
+    "something didn't work",
+    'something didn\u2019t work',
+    'unexpected problem while performing this task',
+)
+CIRC_CONFIRMED = 'confirmed'
+CIRC_NO_CONFIRM = 'no_confirm'
+CIRC_LOAN_CAP = 'loan_cap'
+DEFAULT_LOAN_LIMIT = 10
+_LOAN_COUNT_RE = re.compile(r'(\d+)\s+of\s+(\d+)\s+loans', re.IGNORECASE)
 
-    Same control borrow_audiobook_hold uses. ``verb`` is only for the log line
-    ('hold' or 'borrow').
+
+def parse_loan_counts(text):
+    """(used, limit) from Libby's "3 of 10 loans" card text, or None.
+
+    The circ sheet lists every card (the partner card shows "-- of --"); the
+    highest used count among cards with real numbers is returned.
+    """
+    best = None
+    for used, limit in _LOAN_COUNT_RE.findall(text or ''):
+        pair = (int(used), int(limit))
+        if best is None or pair[0] > best[0]:
+            best = pair
+    return best
+
+
+def loan_limit_from_config(cfg=None):
+    cfg = config if cfg is None else cfg
+    try:
+        value = int((cfg or {}).get('LIBBY_LOAN_LIMIT') or DEFAULT_LOAN_LIMIT)
+    except (TypeError, ValueError, AttributeError):
+        value = DEFAULT_LOAN_LIMIT
+    return value if value > 0 else DEFAULT_LOAN_LIMIT
+
+
+def circ_loan_counts(page):
+    """Loan counts shown on the open borrow sheet, or None when not readable."""
+    try:
+        spoken = page.locator('.library-card-spoken-counts')
+        texts = []
+        for i in range(min(spoken.count(), 6)):
+            try:
+                texts.append(spoken.nth(i).inner_text(timeout=1000))
+            except Exception:
+                continue
+        counts = parse_loan_counts(' '.join(texts))
+        if counts:
+            return counts
+        return parse_loan_counts(page.locator('body').inner_text(timeout=2000))
+    except Exception:
+        return None
+
+
+def count_shelf_loans(page):
+    """Number of loans (any format) on the open shelf, or None when unreadable."""
+    try:
+        return int(page.locator('.title-list-tiles .title-tile.data-tile-class_loan').count())
+    except Exception:
+        return None
+
+
+def circ_error_visible(page):
+    try:
+        text = normalize_text(page.locator('body').inner_text(timeout=2000)).lower()
+    except Exception:
+        return False
+    return any(phrase in text for phrase in CIRC_ERROR_PHRASES)
+
+
+def _first_visible(page, selectors):
+    for selector in selectors:
+        try:
+            loc = page.locator(selector)
+            if loc.count() and loc.first.is_visible():
+                return loc.first
+        except Exception:
+            continue
+    return None
+
+
+def _settle(page):
+    try:
+        page.wait_for_load_state('networkidle', timeout=PLAYWRIGHT_TIMEOUT_MS)
+    except PlaywrightTimeoutError:
+        pass
+    except Exception as e:
+        if is_closed_target_error(e):
+            raise
+    time.sleep(2)
+
+
+def _confirm_circ_action(page, verb, loan_limit=None, max_continue=3, max_try_again=2):
+    """Finish Libby's borrow/hold sheet. Returns CIRC_CONFIRMED, CIRC_NO_CONFIRM or CIRC_LOAN_CAP.
+
+    Clicks through the partner-library "Checking" screen (Continue) and
+    Libby's "Something didn't work" screen (Try Again) on the way to
+    button.circ-confirm-button. For a borrow, the card's loan count on the
+    sheet is checked first; at the limit nothing is confirmed.
     """
     confirm = page.locator('button.circ-confirm-button')
-    try:
-        confirm.first.wait_for(state='visible', timeout=PLAYWRIGHT_TIMEOUT_MS)
-        print(f"Confirming {verb}...")
-        confirm.first.scroll_into_view_if_needed()
-        confirm.first.click(timeout=PLAYWRIGHT_TIMEOUT_MS)
+    continues = 0
+    retries = 0
+    deadline = time.time() + PLAYWRIGHT_TIMEOUT_MS / 1000.0
+    while time.time() < deadline:
         try:
-            page.wait_for_load_state('networkidle', timeout=PLAYWRIGHT_TIMEOUT_MS)
-        except PlaywrightTimeoutError:
-            pass
-        time.sleep(2)
-        return True
-    except PlaywrightTimeoutError:
-        print(f"  (No {verb} confirm button appeared.)")
+            if confirm.count() and confirm.first.is_visible():
+                if verb == 'borrow':
+                    counts = circ_loan_counts(page)
+                    limit = loan_limit or (counts[1] if counts else None) or loan_limit_from_config()
+                    if counts:
+                        print(f"  Loans on the card: {counts[0]} of {counts[1]}.")
+                    if counts and counts[0] >= min(limit, counts[1]):
+                        print(f"  Loan limit reached ({counts[0]} of {counts[1]}); not borrowing.")
+                        return CIRC_LOAN_CAP
+                print(f"Confirming {verb}...")
+                confirm.first.scroll_into_view_if_needed()
+                confirm.first.click(timeout=PLAYWRIGHT_TIMEOUT_MS)
+                _settle(page)
+                return CIRC_CONFIRMED
+        except Exception as e:
+            if is_closed_target_error(e):
+                raise
+        partner = _first_visible(page, PARTNER_CONTINUE_SELECTORS)
+        if partner is not None and continues < max_continue:
+            continues += 1
+            print(f"  Partner-library 'Checking' screen; clicking Continue ({continues}).")
+            try:
+                partner.click(timeout=PLAYWRIGHT_TIMEOUT_MS)
+            except Exception as e:
+                if is_closed_target_error(e):
+                    raise
+                print(f"  Continue click failed: {e}")
+            _settle(page)
+            deadline = time.time() + PLAYWRIGHT_TIMEOUT_MS / 1000.0
+            continue
+        try_again = _first_visible(page, CIRC_TRY_AGAIN_SELECTORS)
+        if try_again is not None and retries < max_try_again:
+            retries += 1
+            print(f"  Libby said something didn't work; clicking Try Again ({retries}/{max_try_again}).")
+            try:
+                try_again.click(timeout=PLAYWRIGHT_TIMEOUT_MS)
+            except Exception as e:
+                if is_closed_target_error(e):
+                    raise
+            _settle(page)
+            deadline = time.time() + PLAYWRIGHT_TIMEOUT_MS / 1000.0
+            continue
+        time.sleep(0.5)
+    print(f"  (No {verb} confirm button appeared.)")
+    return CIRC_NO_CONFIRM
+
+
+def retry_after_circ_error(page, verb, attempts_left):
+    """On Libby's error screen, click Try Again and confirm again. True when retried."""
+    if attempts_left <= 0 or not circ_error_visible(page):
         return False
+    try_again = _first_visible(page, CIRC_TRY_AGAIN_SELECTORS)
+    if try_again is None:
+        return False
+    print(f"  Libby said something didn't work after the {verb}; clicking Try Again.")
+    try:
+        try_again.click(timeout=PLAYWRIGHT_TIMEOUT_MS)
     except Exception as e:
-        print(f"  ({verb} confirm failed: {e})")
+        if is_closed_target_error(e):
+            raise
         return False
+    _settle(page)
+    _confirm_circ_action(page, verb)
+    return True
 
 
 # A search page is not readable until the spinner is gone and a results
@@ -1863,7 +2260,9 @@ def borrow_audiobook_from_title_page(page, title, scope=None):
 
     LIVE TEST: the Borrow control on the title page (not the shelf hold tile).
     Uses the same circ-confirm-button as borrow_audiobook_hold. Returns True
-    when Libby shows the post-borrow success page or a matching loan tile.
+    when Libby shows the post-borrow success page or a matching loan tile,
+    CIRC_LOAN_CAP when the card is at its loan limit (nothing borrowed), and
+    False otherwise.
     """
     print(f"Available now — borrowing '{title}' instead of placing a hold...")
     clicked = _click_first_visible_selector(scope if scope is not None else page, LIBBY_TITLE_BORROW_SELECTORS)
@@ -1877,12 +2276,20 @@ def borrow_audiobook_from_title_page(page, title, scope=None):
         pass
     time.sleep(2)
     save_snapshot(page, "after_title_borrow_click")
-    _confirm_circ_action(page, 'borrow')
+    confirmed = _confirm_circ_action(page, 'borrow')
+    if confirmed == CIRC_LOAN_CAP:
+        save_snapshot(page, "borrow_loan_cap")
+        return CIRC_LOAN_CAP
 
     print("Waiting for borrow to complete...")
     wait_sec = min(45, PLAYWRIGHT_TIMEOUT_MS / 1000.0)
     deadline = time.time() + wait_sec
+    retries_left = 2
     while time.time() < deadline:
+        if retry_after_circ_error(page, 'borrow', retries_left):
+            retries_left -= 1
+            deadline = time.time() + wait_sec
+            continue
         if borrow_success_visible(page, title):
             print(f"Borrow succeeded: '{title}' (Open Audiobook on success page).")
             save_snapshot(page, "after_borrow_loan")
@@ -1994,7 +2401,7 @@ def _search_and_open_audiobook(page, title, author):
     return None, last_status
 
 
-def place_audiobook_hold(page, title, author=''):
+def place_audiobook_hold(page, title, author='', allow_borrow=True):
     """Search Libby for an audiobook and place a hold.
 
     ``author`` disambiguates. Only audiobook-format results are eligible.
@@ -2010,6 +2417,8 @@ def place_audiobook_hold(page, title, author=''):
     * ``borrowed`` — the copy was available now, so Borrow was confirmed
       instead of a hold. The success page is left open.
     * ``available_now`` — Borrow was the right action but did not complete.
+    * ``deferred_loan_cap`` — available now, but the card is at its loan
+      limit (or ``allow_borrow`` is False), so nothing was borrowed.
     * ``not_found`` / ``ambiguous`` / ``failed`` / ``unknown``.
 
     LIVE TEST: search, filter, and title-page selectors. See the
@@ -2066,7 +2475,19 @@ def place_audiobook_hold(page, title, author=''):
         print(f"  '{matched_title}' is not available from this library.")
         return hold_result(HOLD_NOT_OWNED, matched_title, matched_author, body[:240])
     if action == HOLD_AVAILABLE_NOW:
-        if borrow_audiobook_from_title_page(page, matched_title, scope=click_scope):
+        if not allow_borrow:
+            print(f"  '{matched_title}' is available now, but the loan limit is reached; deferring the borrow.")
+            return hold_result(
+                HOLD_DEFERRED, matched_title, matched_author,
+                'Available now; loan limit reached, borrow deferred.',
+            )
+        borrowed = borrow_audiobook_from_title_page(page, matched_title, scope=click_scope)
+        if borrowed == CIRC_LOAN_CAP:
+            return hold_result(
+                HOLD_DEFERRED, matched_title, matched_author,
+                'Available now; loan limit reached, borrow deferred.',
+            )
+        if borrowed:
             return hold_result(
                 HOLD_BORROWED, matched_title, matched_author,
                 'Available now — borrowed instead of placing a hold.',
@@ -2096,7 +2517,12 @@ def place_audiobook_hold(page, title, author=''):
 
     wait_sec = min(30, PLAYWRIGHT_TIMEOUT_MS / 1000.0)
     deadline = time.time() + wait_sec
+    retries_left = 2
     while time.time() < deadline:
+        if retry_after_circ_error(page, 'hold', retries_left):
+            retries_left -= 1
+            deadline = time.time() + wait_sec
+            continue
         if _hold_placed_now(page, tile):
             print(f"Hold placed: '{matched_title}'.")
             return hold_result(HOLD_PLACED, matched_title, matched_author)
@@ -2327,6 +2753,7 @@ HOLD_AMBIGUOUS = 'ambiguous'
 HOLD_FAILED = 'failed'
 HOLD_UNKNOWN = 'unknown'
 HOLD_CAN_PLACE = 'can_place'
+HOLD_DEFERRED = 'deferred_loan_cap'
 
 
 def hold_result(status, title='', author='', detail=''):
@@ -3034,6 +3461,14 @@ def handle_request(request):
     # match the audio it actually streams, which would mis-pair a CDN download onto the
     # wrong part (e.g. saving Part 5's audio as Part_01.mp3).
     if not downloads_enabled:
+        # Still remember the signed URL of any part the player loads early
+        # (often Part 1, buffered before the rewind). Nothing is downloaded or
+        # accepted here; Step 4 can fetch that part by its own URL later.
+        if "listen.libbyapp.com" in request.url:
+            early = re.search(r"Part(\d+).mp3\?cmpt=", request.url, re.IGNORECASE)
+            if early:
+                with active_downloads_lock:
+                    _signed_spine_urls.setdefault(int(early.group(1)), request.url)
         return
 
     # Case 1: Intercept initial Libby part request (contains PartXX.mp3)
@@ -3193,6 +3628,79 @@ def handle_request(request):
 # Global variable for configuration (will be loaded in run())
 config = {}
 
+# How the last download_playing_audiobook call ended. A book only counts as
+# complete when the player loaded and the forward pass reached the last chapter.
+last_download_status = {'player_ready': False, 'reached_end': False}
+
+PLAYER_READY_TIMEOUT_MS = 30000
+PLAYER_RELOADS = 2
+
+
+def wait_for_player_ready(page, reloads=PLAYER_RELOADS, timeout_ms=PLAYER_READY_TIMEOUT_MS):
+    """Wait for the player's Next Chapter control. Reload the page when it never shows."""
+    for attempt in range(reloads + 1):
+        try:
+            frame = page.frame_locator('iframe[src*="listen.libbyapp.com"]')
+            frame.locator('button[aria-label*="Next Chapter"]').first.wait_for(state='visible', timeout=timeout_ms)
+            if attempt:
+                print(f"  Player controls appeared after {attempt} reload(s).")
+            return True
+        except PlaywrightTimeoutError:
+            if attempt >= reloads:
+                break
+            print(f"Player controls did not appear within {timeout_ms // 1000}s; reloading the player ({attempt + 1}/{reloads})...")
+            try:
+                page.reload(wait_until='domcontentloaded', timeout=PLAYWRIGHT_TIMEOUT_MS * 2)
+            except Exception as e:
+                if is_closed_target_error(e):
+                    raise
+                print(f"  Player reload failed: {e}")
+            time.sleep(5)
+    return False
+
+
+def seek_search_for_part(page, player_frame, target, lo_px, hi_px, max_probes=20, trigger_timeout_s=12):
+    """Binary-search the seekometer tape for ``target``. True when it was accepted.
+
+    Uses the same order gate as the forward pass: only the expected part is
+    accepted, so a probe inside ``target`` captures it.
+    """
+    if lo_px is None or hi_px is None or hi_px <= lo_px:
+        return False
+    s_lo, s_hi = float(lo_px), float(hi_px)
+    probes = 0
+    while probes < max_probes and next_expected_part() == target:
+        if s_hi - s_lo < 30:
+            break
+        mid = (s_lo + s_hi) / 2.0
+        seq_before = _trigger_seq
+        landed_px = seek_tape_to_px(page, player_frame, mid)
+        if landed_px is None:
+            return False
+        probes += 1
+        deadline = time.time() + trigger_timeout_s
+        while time.time() < deadline and _trigger_seq == seq_before:
+            time.sleep(0.25)
+        if _trigger_seq != seq_before:
+            last_seq = _trigger_seq
+            quiet_since = time.time()
+            settle_deadline = time.time() + 8
+            while time.time() < settle_deadline and (time.time() - quiet_since) < 2.0:
+                time.sleep(0.25)
+                if _trigger_seq != last_seq:
+                    last_seq = _trigger_seq
+                    quiet_since = time.time()
+        cur = _last_seen_part
+        settled = tape_position_px(player_frame)
+        if settled is None:
+            settled = landed_px
+        print(f"  [seek-search] probe {probes}/{max_probes}: tape_px={settled:.0f} -> part {cur} (target {target})")
+        if cur < target:
+            s_lo = max(s_lo, settled)
+        elif cur > target:
+            s_hi = min(s_hi, settled)
+    return next_expected_part() != target
+
 def download_playing_audiobook(page, book_download_dir, title_metadata, selected_title, selected_author=''):
     """Rewind and download parts for an audiobook whose Libby player is already open.
 
@@ -3210,16 +3718,20 @@ def download_playing_audiobook(page, book_download_dir, title_metadata, selected
     # resume position that loaded above was ignored; Part 1 will be the first part
     # accepted once the rewind navigation triggers it.
     global downloads_enabled, _latest_libby_part_number_trigger
+    last_download_status['player_ready'] = False
+    last_download_status['reached_end'] = False
+    # Wait for the player to be ready before rewinding, keyed on the Next Chapter
+    # button. That button is present throughout the book, whereas Previous Chapter
+    # is hidden at the very start. A player that never shows it is reloaded; if it
+    # still never loads, stop here instead of mistaking it for the end of the book.
+    if not wait_for_player_ready(page):
+        print("Player controls never appeared, even after reloading. Not downloading this time.")
+        save_snapshot(page, "player_not_ready")
+        reset_download_state()
+        return 0
+    last_download_status['player_ready'] = True
     try:
         player_frame_init = page.frame_locator('iframe[src*="listen.libbyapp.com"]')
-        # Wait for the player to be ready before rewinding, keyed on the Next Chapter
-        # button. That button is present throughout the book, whereas Previous Chapter
-        # is hidden at the very start - so waiting on Previous Chapter would stall for
-        # the full timeout whenever the book opens at/near the beginning.
-        try:
-            player_frame_init.locator('button[aria-label*="Next Chapter"]').first.wait_for(state='visible', timeout=PLAYWRIGHT_TIMEOUT_MS)
-        except PlaywrightTimeoutError:
-            print("Warning: player controls did not become visible within 60s; rewind may fail.")
 
         # The initial auto-load (resume position + manifest traffic) is done. Enable
         # the handler now so the rewind navigation's Part 1 trigger is the first
@@ -3260,7 +3772,9 @@ def download_playing_audiobook(page, book_download_dir, title_metadata, selected
     # --- Step 3: Player Control and Forward Part Discovery ---
     initial_parts_count = len(downloaded_parts)
     no_new_parts_count = 0
-    MAX_NO_NEW_PARTS_ITERATIONS = 10 # Stop if no new parts found for this many clicks
+    # Parts are often longer than several chapters (Shades of Grey's Part 1 spans
+    # 10+ chapters), so 10 clicks without a new part stopped books at 0 parts.
+    MAX_NO_NEW_PARTS_ITERATIONS = 40 # Stop if no new parts found for this many clicks
     MAX_FORWARD_CLICKS = 500 # Safety limit for forward clicks
 
     MAX_SEEK_PROBES = 20          # Binary-search probes per missing part (resolution ~1/2^20 of the slider)
@@ -3302,7 +3816,11 @@ def download_playing_audiobook(page, book_download_dir, title_metadata, selected
         # audio end via chapter skips, so this - not the play button's "The End"
         # text - is our stop signal.
         if nc_count == 0 or not nc_visible:
+            if nc_count < 0:
+                print("Player is unreachable (browser or page closed). Stopping forward pass.")
+                break
             print("End of book detected: 'Next Chapter' button is not present/visible. Stopping forward pass.")
+            last_download_status['reached_end'] = True
             save_snapshot(page, "end_of_book")
             break
 
@@ -3515,6 +4033,14 @@ def download_playing_audiobook(page, book_download_dir, title_metadata, selected
     # undercount and silently declare success with parts missing (e.g. a run
     # that downloaded 1-8 but saw triggers for 11 is missing 9-11, not "done").
     highest_known_part = max(max_part_number_found, max_part_number_seen)
+    with active_downloads_lock:
+        sniffed = dict(_sniffed_spine_urls)
+    if sniffed:
+        manifest_max = max(sniffed)
+        print(f"  Player manifest lists signed URLs for {len(sniffed)} part(s), up to Part {manifest_max}.")
+        highest_known_part = max(highest_known_part, manifest_max)
+        for part_num, signed in sniffed.items():
+            _signed_spine_urls.setdefault(part_num, signed)
     missing_parts = []
     for i in range(1, highest_known_part + 1):
         if i not in downloaded_parts:
@@ -3612,7 +4138,38 @@ def download_playing_audiobook(page, book_download_dir, title_metadata, selected
         # at the end of the book sit just behind The End; chapter-scanning from
         # the start fails because Previous/Next Chapter are relabelled there.
         still_missing = [p for p in missing_parts if p not in downloaded_parts]
-        if still_missing:
+        if still_missing and page_is_alive(page):
+            # Method 1b: binary-search the whole tape for each missing part. A
+            # chapter that spans several parts (Protector's 205-minute chapter
+            # over Parts 5-7) is too long for the 15s walk below.
+            player_fl = page.frame_locator('iframe[src*="listen.libbyapp.com"]')
+            tape_w = None
+            try:
+                tape_w = float(player_fl.locator('.seekometer-tape').first.evaluate("el => el.getBoundingClientRect().width"))
+            except Exception as e:
+                print(f"  [seek-search] could not read tape width ({e})")
+            if tape_w:
+                for target in list(still_missing):
+                    if target in downloaded_parts or next_expected_part() != target:
+                        continue
+                    print(f"  Tape search for missing Part {target}...")
+                    if seek_search_for_part(page, player_fl, target, 0, tape_w):
+                        wait_deadline = time.time() + 30
+                        while time.time() < wait_deadline and target not in downloaded_parts:
+                            time.sleep(1)
+                        if target in downloaded_parts:
+                            print(f"  Successfully retrieved Part {target} by tape search.")
+                        else:
+                            # Accepted but the audio fetch did not land; try its signed URL.
+                            if target in _signed_spine_urls:
+                                download_part_from_signed_url(page, target, _signed_spine_urls[target])
+                    with active_downloads_lock:
+                        # Do not let a captured-but-undownloaded part block the next target.
+                        if target not in downloaded_parts:
+                            found_parts.discard(target)
+                            break
+            still_missing = [p for p in missing_parts if p not in downloaded_parts]
+        if still_missing and page_is_alive(page):
             print(f"\n15s walk for {len(still_missing)} remaining missing parts: {still_missing}")
             player_fl = page.frame_locator('iframe[src*="listen.libbyapp.com"]')
             landed = max(max_part_number_seen, max(still_missing)) + 1
@@ -3625,6 +4182,8 @@ def download_playing_audiobook(page, book_download_dir, title_metadata, selected
                 print(f"  Parts still missing after 15s walk: {final_missing}")
             else:
                 print(f"  All parts successfully retrieved!")
+        elif still_missing:
+            print(f"  Player is gone; parts still missing: {still_missing}")
 
     print("All download attempts complete.")
 
@@ -3639,6 +4198,290 @@ def download_playing_audiobook(page, book_download_dir, title_metadata, selected
     part_count = len(downloaded_files)
     reset_download_state()
     return part_count
+
+
+def sign_in_to_libby(page, sync=False):
+    """Walk Libby's card sign-in on a fresh page and open the shelf.
+
+    Returns True when the shelf tab was reached, False when a step failed.
+    The interactive prompts only run when the saved config lacks an index.
+    """
+    # --- Step 1: Login to Libby ---
+    print("Navigating to Libby login page...")
+    page.goto("https://libbyapp.com/")
+    page.wait_for_load_state('networkidle') # Wait for initial page load
+    save_debug_screenshot(page, "01_initial_load.png")
+
+    # Click "Yes, I Have A Library Card" button
+    print("Clicking 'Yes, I Have A Library Card' button...")
+    try:
+        # Using triple double quotes for robustness
+        page.click("""button[role="button"]:has-text("Yes, I Have A Library Card")""")
+        page.wait_for_load_state('networkidle')
+        time.sleep(2) # Give a moment for the next page to load
+        save_debug_screenshot(page, "02_after_yes_card.png")
+    except PlaywrightTimeoutError:
+        print("Error: Could not find or click the 'Yes, I Have A Library Card' button. "
+              "The page might have changed or loaded unexpectedly.")
+        return False
+
+    # Click "Search For A Library" button
+    print("Clicking 'Search For A Library' button...")
+    try:
+        # Using triple double quotes for robustness
+        page.click("""button[role="button"]:has-text("Search For A Library")""")
+        page.wait_for_load_state('networkidle')
+        time.sleep(2) # Give a moment for the next page to load
+        save_debug_screenshot(page, "03_after_search_library.png")
+    except PlaywrightTimeoutError:
+        print("Error: Could not find or click the 'Search For A Library' button. "
+              "The page might have changed or loaded unexpectedly.")
+        return False
+
+    # Enter library name into search field
+    print(f"Entering library name: '{config['LIBRARY']}' into search field...")
+    try:
+        # Using the provided HTML, the input has id="shibui-form-input-control-0001"
+        # and placeholder="Search…". The ID is the most reliable selector.
+        page.fill('#shibui-form-input-control-0001', config['LIBRARY'])
+        page.wait_for_load_state('networkidle')
+        time.sleep(3) # Give time for search results to load
+        save_debug_screenshot(page, "04_after_library_search_input.png")
+    except PlaywrightTimeoutError:
+        print("Error: Could not find or fill the library search input field. "
+              "Please inspect the selector.")
+        return False
+
+    # --- Poll user for library selection from search results ---
+    print("\nSearching for your library...")
+    try:
+        # Wait for search results to appear.
+        # The HTML shows button.library-autocomplete-result elements.
+        page.wait_for_selector('button.library-autocomplete-result', timeout=PLAYWRIGHT_TIMEOUT_MS)
+
+        library_result_elements = page.locator('button.library-autocomplete-result').all()
+        library_names = []
+        for i, element in enumerate(library_result_elements):
+            # Extract the text from h2 (system name) and h3 (branch name)
+            system_name_element = element.locator('h2.library-branch-details-system-name').first
+            branch_name_element = element.locator('h3.library-branch-details-branch-name').first
+
+            full_name = ""
+            if system_name_element:
+                full_name += system_name_element.text_content().strip()
+            if branch_name_element:
+                branch_text = branch_name_element.text_content().strip()
+                if full_name and branch_text: # If both exist, combine with a separator
+                    full_name += f" ({branch_text})"
+                elif branch_text: # If only branch name exists
+                    full_name += branch_text
+
+            if full_name:
+                library_names.append(full_name)
+
+        if not library_names:
+            print("No libraries found matching your search term.")
+            return False
+
+        print("Found the following libraries:")
+        for i, name in enumerate(library_names):
+            print(f"{i+1}. {name}")
+
+        # If the option index is not in config or invalid, prompt the user
+        if 'LIBRARY_SEARCH_RESULT_INDEX' not in config or \
+           not (0 <= config['LIBRARY_SEARCH_RESULT_INDEX'] < len(library_names)):
+            while True:
+                try:
+                    choice = input("Enter the number of your library from the list: ")
+                    choice_index = int(choice) - 1
+                    if 0 <= choice_index < len(library_names):
+                        config['LIBRARY_SEARCH_RESULT_INDEX'] = choice_index
+                        save_config(config) # Save the selected index
+                        break
+                    else:
+                        print("Invalid choice. Please enter a number from the list.")
+                except ValueError:
+                    print("Invalid input. Please enter a number.")
+        else:
+            print(f"Using saved library search result option: {library_names[config['LIBRARY_SEARCH_RESULT_INDEX']]}")
+
+        # Click the corresponding library result
+        # We use the locator directly with nth() to click the specific element
+        library_result_elements[config['LIBRARY_SEARCH_RESULT_INDEX']].click()
+        page.wait_for_load_state('networkidle')
+        time.sleep(3)
+        screenshot_filename = f"05_after_select_library_from_results_{config['LIBRARY_SEARCH_RESULT_INDEX']+1}.png"
+        save_debug_screenshot(page, screenshot_filename)
+
+    except PlaywrightTimeoutError:
+        print("Error: Library search results did not appear in time or selector is incorrect.")
+        return False
+    except Exception as e:
+        print(f"An error occurred while selecting library from search results: {e}")
+        return False
+
+    # Click "Sign In With My Card" button
+    print("Clicking 'Sign In With My Card' button...")
+    try:
+        # Using triple double quotes for robustness
+        page.click("""button[role="button"]:has-text("Sign In With My Card")""")
+        page.wait_for_load_state('networkidle')
+        time.sleep(2) # Give a moment for the next page to load
+        save_debug_screenshot(page, "06_after_sign_in_with_card.png")
+    except PlaywrightTimeoutError:
+        print("Error: Could not find or click the 'Sign In With My Card' button. "
+              "The page might have changed or loaded unexpectedly.")
+        return False
+
+    # --- Handle library card usage option ---
+    print("\nHandling 'Where do you use your library card?' option...")
+    try:
+        # Wait for the options to be visible
+        page.wait_for_selector('.auth-ils-list button', timeout=PLAYWRIGHT_TIMEOUT_MS)
+
+        # Get all library choice buttons
+        library_choice_buttons = page.locator('.auth-ils-list button').all()
+        options_text = []
+        option_buttons = []
+        for i, button in enumerate(library_choice_buttons):
+            # inner_text() keeps line breaks between child elements (e.g. the
+            # option name and a "Recommended choice." badge); join them visibly.
+            text = button.inner_text().strip()
+            if text: # Only add non-empty text
+                text = ' — '.join(line.strip() for line in text.splitlines() if line.strip())
+                options_text.append(text)
+                option_buttons.append(button)
+
+        if not options_text:
+            print("No library card usage options found on the page.")
+            return False
+
+        # If the option index is not in config or invalid, list the options and prompt the user
+        if 'LIBRARY_CARD_USAGE_OPTION_INDEX' not in config or \
+           not (0 <= config['LIBRARY_CARD_USAGE_OPTION_INDEX'] < len(options_text)):
+            print("Where do you use your library card?")
+            for i, option in enumerate(options_text):
+                print(f"{i+1}. {option}")
+            while True:
+                try:
+                    choice = input("Enter the number of your choice: ")
+                    choice_index = int(choice) - 1
+                    if 0 <= choice_index < len(options_text):
+                        config['LIBRARY_CARD_USAGE_OPTION_INDEX'] = choice_index
+                        save_config(config) # Save the selected index
+                        break
+                    else:
+                        print("Invalid choice. Please enter a number from the list.")
+                except ValueError:
+                    print("Invalid input. Please enter a number.")
+        else:
+            print(f"Using saved library card usage option: {options_text[config['LIBRARY_CARD_USAGE_OPTION_INDEX']]}")
+
+        # Click the corresponding button based on the stored/selected index
+        option_buttons[config['LIBRARY_CARD_USAGE_OPTION_INDEX']].click(timeout=PLAYWRIGHT_TIMEOUT_MS)
+        try:
+            page.wait_for_load_state('networkidle', timeout=PLAYWRIGHT_TIMEOUT_MS)
+        except PlaywrightTimeoutError:
+            print("Note: network did not go idle after selecting card usage option; continuing anyway.")
+        time.sleep(3)
+        # Fix: Separated f-string for filename from os.path.join
+        filename = f"07_after_select_card_usage_{config['LIBRARY_CARD_USAGE_OPTION_INDEX']+1}.png"
+        save_debug_screenshot(page, filename)
+
+    except PlaywrightTimeoutError as e:
+        print(f"Error: timed out during library card usage option step: {e}")
+        return False
+    except Exception as e:
+        print(f"An error occurred while handling library card usage options: {e}")
+        return False
+
+    # Enter library card number
+    print(format_card_entry_log(config['LIBRARY_CARD_NUMBER']))
+    try:
+        # Using the provided HTML, the input has id="shibui-form-input-control-0002"
+        # and placeholder="Search…". The ID is the most reliable selector.
+        page.fill('#shibui-form-input-control-0002', config['LIBRARY_CARD_NUMBER'])
+        page.wait_for_load_state('networkidle')
+        time.sleep(3) # Give time for search results to load (search happens automatically)
+        save_debug_screenshot(page, "08_after_card_number_input.png")
+    except PlaywrightTimeoutError:
+        print("Error: Could not find or fill the library card number field. "
+              "Please inspect the selector.")
+        return False
+
+    # Click "Next" button
+    print("Clicking 'Next' button...")
+    try:
+        # Using triple double quotes for robustness
+        page.click("""button[role="button"]:has-text("Next")""")
+        page.wait_for_load_state('networkidle')
+        time.sleep(2) # Give a moment for the next page to load
+        save_debug_screenshot(page, "09_after_card_number_next.png")
+    except PlaywrightTimeoutError:
+        print("Error: Could not find or click the 'Next' button. "
+              "The page might have changed or loaded unexpectedly.")
+        return False
+
+    # Enter PIN
+    print(format_pin_entry_log())
+    try:
+        # Using the provided HTML, the input has id="shibui-form-input-control-0003"
+        # and placeholder="Search…". The ID is the most reliable selector.
+        page.fill('#shibui-form-input-control-0003', config['LIBBY_PASSWORD'])
+        page.wait_for_load_state('networkidle')
+        time.sleep(3) # Give time for search results to load (search happens automatically)
+        save_debug_screenshot(page, "10_after_pin_input.png")
+    except PlaywrightTimeoutError:
+        print("Error: Could not find or fill the PIN field. "
+              "Please inspect the selector.")
+        return False
+
+    # Click Sign In button
+    print("Attempting to log in...")
+    try:
+        # Using triple double quotes for robustness
+        page.click("""button[role="button"]:has-text("Sign In")""")
+        page.wait_for_load_state('networkidle')
+        time.sleep(2) # Give a moment for the next page to load
+        save_debug_screenshot(page, "11_after_final_sign_in.png")
+    except PlaywrightTimeoutError:
+        print("Error: Could not find or click the 'Sign In' button. "
+              "The page might have changed or loaded unexpectedly.")
+        return False
+
+    # Click "Next" button (This might be a final confirmation after successful login)
+    print("Clicking 'Next' button (post-login confirmation)...")
+    try:
+        # Using triple double quotes for robustness
+        page.click("""button[role="button"]:has-text("Next")""", timeout=5000) # Shorter timeout for optional button
+        page.wait_for_load_state('networkidle')
+        time.sleep(2)
+        save_debug_screenshot(page, "12_after_post_login_next.png")
+    except PlaywrightTimeoutError:
+        print("No 'Next' button found after login, proceeding.")
+    except Exception as e:
+        print(f"An unexpected error occurred clicking post-login 'Next': {e}")
+
+
+    page.wait_for_load_state('networkidle', timeout=PLAYWRIGHT_TIMEOUT_MS)
+    print("Login attempt complete. Checking if logged in...")
+    save_debug_screenshot(page, "13_after_login_complete.png")
+
+    # --- Step 2: Navigate to Audiobook ---
+    print("Navigating to audiobook section...")
+
+    # First, navigate to the "Shelf" or "Loans" section.
+    print("Clicking 'Shelf' button in footer navigation...")
+    try:
+        page.click('#footer-nav-shelf')
+        page.wait_for_load_state('networkidle')
+        time.sleep(2) # Short pause for UI to settle
+        save_debug_screenshot(page, "14_on_shelf_page.png")
+    except PlaywrightTimeoutError:
+        print("Error: Could not find or click the 'Shelf' button. "
+              "The footer navigation might have changed or not loaded.")
+        return False
+    return True
 
 
 def run(sync=False, audiobooks_root=None, recheck_days=30, limit=None):
@@ -3673,303 +4516,57 @@ def run(sync=False, audiobooks_root=None, recheck_days=30, limit=None):
     # Initialize Playwright with the stealth plugin
     with Stealth().use_sync(sync_playwright()) as p:
         browser = None # Initialize browser to None for proper cleanup in finally block
-        try:
+        launch_args = {
+            "headless": HEADLESS_MODE,
+            "args": ["--no-sandbox", "--disable-setuid-sandbox"],
+            "channel": "chrome" # Explicitly request the branded Chrome channel
+        }
+
+        def _open_signed_in_page():
+            """Launch Chrome, attach the capture handlers, sign in. Returns (browser, page)."""
             print("Launching browser...")
-            launch_args = {
-                "headless": HEADLESS_MODE,
-                "args": ["--no-sandbox", "--disable-setuid-sandbox"],
-                "channel": "chrome" # Explicitly request the branded Chrome channel
-            }
-
-            browser = p.chromium.launch(**launch_args)
-            page = browser.new_page()
-            page.set_default_timeout(PLAYWRIGHT_TIMEOUT_MS)
-            page.set_default_navigation_timeout(PLAYWRIGHT_TIMEOUT_MS)
-
-            # Attach the request handler
-            page.on("request", handle_request)
-
-            # --- Step 1: Login to Libby ---
-            print("Navigating to Libby login page...")
-            page.goto("https://libbyapp.com/")
-            page.wait_for_load_state('networkidle') # Wait for initial page load
-            save_debug_screenshot(page, "01_initial_load.png")
-
-            # Click "Yes, I Have A Library Card" button
-            print("Clicking 'Yes, I Have A Library Card' button...")
+            new_browser = p.chromium.launch(**launch_args)
             try:
-                # Using triple double quotes for robustness
-                page.click("""button[role="button"]:has-text("Yes, I Have A Library Card")""")
-                page.wait_for_load_state('networkidle')
-                time.sleep(2) # Give a moment for the next page to load
-                save_debug_screenshot(page, "02_after_yes_card.png")
-            except PlaywrightTimeoutError:
-                print("Error: Could not find or click the 'Yes, I Have A Library Card' button. "
-                      "The page might have changed or loaded unexpectedly.")
-                return 1 if sync else None
-
-            # Click "Search For A Library" button
-            print("Clicking 'Search For A Library' button...")
-            try:
-                # Using triple double quotes for robustness
-                page.click("""button[role="button"]:has-text("Search For A Library")""")
-                page.wait_for_load_state('networkidle')
-                time.sleep(2) # Give a moment for the next page to load
-                save_debug_screenshot(page, "03_after_search_library.png")
-            except PlaywrightTimeoutError:
-                print("Error: Could not find or click the 'Search For A Library' button. "
-                      "The page might have changed or loaded unexpectedly.")
-                return 1 if sync else None
-
-            # Enter library name into search field
-            print(f"Entering library name: '{config['LIBRARY']}' into search field...")
-            try:
-                # Using the provided HTML, the input has id="shibui-form-input-control-0001"
-                # and placeholder="Search…". The ID is the most reliable selector.
-                page.fill('#shibui-form-input-control-0001', config['LIBRARY'])
-                page.wait_for_load_state('networkidle')
-                time.sleep(3) # Give time for search results to load
-                save_debug_screenshot(page, "04_after_library_search_input.png")
-            except PlaywrightTimeoutError:
-                print("Error: Could not find or fill the library search input field. "
-                      "Please inspect the selector.")
-                return 1 if sync else None
-
-            # --- Poll user for library selection from search results ---
-            print("\nSearching for your library...")
-            try:
-                # Wait for search results to appear.
-                # The HTML shows button.library-autocomplete-result elements.
-                page.wait_for_selector('button.library-autocomplete-result', timeout=PLAYWRIGHT_TIMEOUT_MS)
-
-                library_result_elements = page.locator('button.library-autocomplete-result').all()
-                library_names = []
-                for i, element in enumerate(library_result_elements):
-                    # Extract the text from h2 (system name) and h3 (branch name)
-                    system_name_element = element.locator('h2.library-branch-details-system-name').first
-                    branch_name_element = element.locator('h3.library-branch-details-branch-name').first
-
-                    full_name = ""
-                    if system_name_element:
-                        full_name += system_name_element.text_content().strip()
-                    if branch_name_element:
-                        branch_text = branch_name_element.text_content().strip()
-                        if full_name and branch_text: # If both exist, combine with a separator
-                            full_name += f" ({branch_text})"
-                        elif branch_text: # If only branch name exists
-                            full_name += branch_text
-
-                    if full_name:
-                        library_names.append(full_name)
-
-                if not library_names:
-                    print("No libraries found matching your search term.")
-                    return 1 if sync else None
-
-                print("Found the following libraries:")
-                for i, name in enumerate(library_names):
-                    print(f"{i+1}. {name}")
-
-                # If the option index is not in config or invalid, prompt the user
-                if 'LIBRARY_SEARCH_RESULT_INDEX' not in config or \
-                   not (0 <= config['LIBRARY_SEARCH_RESULT_INDEX'] < len(library_names)):
-                    while True:
-                        try:
-                            choice = input("Enter the number of your library from the list: ")
-                            choice_index = int(choice) - 1
-                            if 0 <= choice_index < len(library_names):
-                                config['LIBRARY_SEARCH_RESULT_INDEX'] = choice_index
-                                save_config(config) # Save the selected index
-                                break
-                            else:
-                                print("Invalid choice. Please enter a number from the list.")
-                        except ValueError:
-                            print("Invalid input. Please enter a number.")
-                else:
-                    print(f"Using saved library search result option: {library_names[config['LIBRARY_SEARCH_RESULT_INDEX']]}")
-
-                # Click the corresponding library result
-                # We use the locator directly with nth() to click the specific element
-                library_result_elements[config['LIBRARY_SEARCH_RESULT_INDEX']].click()
-                page.wait_for_load_state('networkidle')
-                time.sleep(3)
-                screenshot_filename = f"05_after_select_library_from_results_{config['LIBRARY_SEARCH_RESULT_INDEX']+1}.png"
-                save_debug_screenshot(page, screenshot_filename)
-
-            except PlaywrightTimeoutError:
-                print("Error: Library search results did not appear in time or selector is incorrect.")
-                return 1 if sync else None
-            except Exception as e:
-                print(f"An error occurred while selecting library from search results: {e}")
-                return 1 if sync else None
-
-            # Click "Sign In With My Card" button
-            print("Clicking 'Sign In With My Card' button...")
-            try:
-                # Using triple double quotes for robustness
-                page.click("""button[role="button"]:has-text("Sign In With My Card")""")
-                page.wait_for_load_state('networkidle')
-                time.sleep(2) # Give a moment for the next page to load
-                save_debug_screenshot(page, "06_after_sign_in_with_card.png")
-            except PlaywrightTimeoutError:
-                print("Error: Could not find or click the 'Sign In With My Card' button. "
-                      "The page might have changed or loaded unexpectedly.")
-                return 1 if sync else None
-
-            # --- Handle library card usage option ---
-            print("\nHandling 'Where do you use your library card?' option...")
-            try:
-                # Wait for the options to be visible
-                page.wait_for_selector('.auth-ils-list button', timeout=PLAYWRIGHT_TIMEOUT_MS)
-
-                # Get all library choice buttons
-                library_choice_buttons = page.locator('.auth-ils-list button').all()
-                options_text = []
-                option_buttons = []
-                for i, button in enumerate(library_choice_buttons):
-                    # inner_text() keeps line breaks between child elements (e.g. the
-                    # option name and a "Recommended choice." badge); join them visibly.
-                    text = button.inner_text().strip()
-                    if text: # Only add non-empty text
-                        text = ' — '.join(line.strip() for line in text.splitlines() if line.strip())
-                        options_text.append(text)
-                        option_buttons.append(button)
-
-                if not options_text:
-                    print("No library card usage options found on the page.")
-                    return 1 if sync else None
-
-                # If the option index is not in config or invalid, list the options and prompt the user
-                if 'LIBRARY_CARD_USAGE_OPTION_INDEX' not in config or \
-                   not (0 <= config['LIBRARY_CARD_USAGE_OPTION_INDEX'] < len(options_text)):
-                    print("Where do you use your library card?")
-                    for i, option in enumerate(options_text):
-                        print(f"{i+1}. {option}")
-                    while True:
-                        try:
-                            choice = input("Enter the number of your choice: ")
-                            choice_index = int(choice) - 1
-                            if 0 <= choice_index < len(options_text):
-                                config['LIBRARY_CARD_USAGE_OPTION_INDEX'] = choice_index
-                                save_config(config) # Save the selected index
-                                break
-                            else:
-                                print("Invalid choice. Please enter a number from the list.")
-                        except ValueError:
-                            print("Invalid input. Please enter a number.")
-                else:
-                    print(f"Using saved library card usage option: {options_text[config['LIBRARY_CARD_USAGE_OPTION_INDEX']]}")
-
-                # Click the corresponding button based on the stored/selected index
-                option_buttons[config['LIBRARY_CARD_USAGE_OPTION_INDEX']].click(timeout=PLAYWRIGHT_TIMEOUT_MS)
+                new_page = new_browser.new_page()
+                new_page.set_default_timeout(PLAYWRIGHT_TIMEOUT_MS)
+                new_page.set_default_navigation_timeout(PLAYWRIGHT_TIMEOUT_MS)
+                # Attach the request handler
+                new_page.on("request", handle_request)
+                new_page.on("response", capture_spine_urls_from_response)
+                if not sign_in_to_libby(new_page, sync=sync):
+                    raise LibbySignInError('Libby sign-in did not reach the shelf')
+                return new_browser, new_page
+            except Exception:
                 try:
-                    page.wait_for_load_state('networkidle', timeout=PLAYWRIGHT_TIMEOUT_MS)
-                except PlaywrightTimeoutError:
-                    print("Note: network did not go idle after selecting card usage option; continuing anyway.")
-                time.sleep(3)
-                # Fix: Separated f-string for filename from os.path.join
-                filename = f"07_after_select_card_usage_{config['LIBRARY_CARD_USAGE_OPTION_INDEX']+1}.png"
-                save_debug_screenshot(page, filename)
+                    new_browser.close()
+                except Exception:
+                    pass
+                raise
 
-            except PlaywrightTimeoutError as e:
-                print(f"Error: timed out during library card usage option step: {e}")
-                return 1 if sync else None
+        if sync:
+            session = BrowserSession(_open_signed_in_page)
+            try:
+                session.start()
             except Exception as e:
-                print(f"An error occurred while handling library card usage options: {e}")
-                return 1 if sync else None
-
-            # Enter library card number
-            print(format_card_entry_log(config['LIBRARY_CARD_NUMBER']))
+                print(f"Could not start a signed-in Libby session: {e}")
+                session.close()
+                return EXIT_BROWSER_FAILED
+            from libby_sync import sync_goodreads_to_libby
             try:
-                # Using the provided HTML, the input has id="shibui-form-input-control-0002"
-                # and placeholder="Search…". The ID is the most reliable selector.
-                page.fill('#shibui-form-input-control-0002', config['LIBRARY_CARD_NUMBER'])
-                page.wait_for_load_state('networkidle')
-                time.sleep(3) # Give time for search results to load (search happens automatically)
-                save_debug_screenshot(page, "08_after_card_number_input.png")
-            except PlaywrightTimeoutError:
-                print("Error: Could not find or fill the library card number field. "
-                      "Please inspect the selector.")
-                return 1 if sync else None
-
-            # Click "Next" button
-            print("Clicking 'Next' button...")
-            try:
-                # Using triple double quotes for robustness
-                page.click("""button[role="button"]:has-text("Next")""")
-                page.wait_for_load_state('networkidle')
-                time.sleep(2) # Give a moment for the next page to load
-                save_debug_screenshot(page, "09_after_card_number_next.png")
-            except PlaywrightTimeoutError:
-                print("Error: Could not find or click the 'Next' button. "
-                      "The page might have changed or loaded unexpectedly.")
-                return 1 if sync else None
-
-            # Enter PIN
-            print(format_pin_entry_log())
-            try:
-                # Using the provided HTML, the input has id="shibui-form-input-control-0003"
-                # and placeholder="Search…". The ID is the most reliable selector.
-                page.fill('#shibui-form-input-control-0003', config['LIBBY_PASSWORD'])
-                page.wait_for_load_state('networkidle')
-                time.sleep(3) # Give time for search results to load (search happens automatically)
-                save_debug_screenshot(page, "10_after_pin_input.png")
-            except PlaywrightTimeoutError:
-                print("Error: Could not find or fill the PIN field. "
-                      "Please inspect the selector.")
-                return 1 if sync else None
-
-            # Click Sign In button
-            print("Attempting to log in...")
-            try:
-                # Using triple double quotes for robustness
-                page.click("""button[role="button"]:has-text("Sign In")""")
-                page.wait_for_load_state('networkidle')
-                time.sleep(2) # Give a moment for the next page to load
-                save_debug_screenshot(page, "11_after_final_sign_in.png")
-            except PlaywrightTimeoutError:
-                print("Error: Could not find or click the 'Sign In' button. "
-                      "The page might have changed or loaded unexpectedly.")
-                return 1 if sync else None
-
-            # Click "Next" button (This might be a final confirmation after successful login)
-            print("Clicking 'Next' button (post-login confirmation)...")
-            try:
-                # Using triple double quotes for robustness
-                page.click("""button[role="button"]:has-text("Next")""", timeout=5000) # Shorter timeout for optional button
-                page.wait_for_load_state('networkidle')
-                time.sleep(2)
-                save_debug_screenshot(page, "12_after_post_login_next.png")
-            except PlaywrightTimeoutError:
-                print("No 'Next' button found after login, proceeding.")
-            except Exception as e:
-                print(f"An unexpected error occurred clicking post-login 'Next': {e}")
-
-
-            page.wait_for_load_state('networkidle', timeout=PLAYWRIGHT_TIMEOUT_MS)
-            print("Login attempt complete. Checking if logged in...")
-            save_debug_screenshot(page, "13_after_login_complete.png")
-
-            # --- Step 2: Navigate to Audiobook ---
-            print("Navigating to audiobook section...")
-
-            # First, navigate to the "Shelf" or "Loans" section.
-            print("Clicking 'Shelf' button in footer navigation...")
-            try:
-                page.click('#footer-nav-shelf')
-                page.wait_for_load_state('networkidle')
-                time.sleep(2) # Short pause for UI to settle
-                save_debug_screenshot(page, "14_on_shelf_page.png")
-            except PlaywrightTimeoutError:
-                print("Error: Could not find or click the 'Shelf' button. "
-                      "The footer navigation might have changed or not loaded.")
-                return 1 if sync else None
-
-            if sync:
-                from libby_sync import sync_goodreads_to_libby
                 return sync_goodreads_to_libby(
-                    page, recheck_days=recheck_days, config=config, limit=limit,
+                    session.page, recheck_days=recheck_days, config=config, limit=limit,
+                    session=session,
                 )
+            finally:
+                session.close()
+                print("Script finished.")
+
+        try:
+            try:
+                browser, page = _open_signed_in_page()
+            except LibbySignInError as e:
+                print(f"{e}.")
+                return None
 
             base_download_dir = config['DOWNLOAD_DIRECTORY']
             downloaded_this_session = []
