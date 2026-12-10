@@ -141,6 +141,45 @@ There is no separate command for this yet; the sync flow calls it. The search bo
 
 The Return link and the overflow menu that sometimes hides it are marked `LIVE TEST`.
 
+## Sync Goodreads to Libby
+
+```bash
+python libby_download.py --sync
+```
+
+With no flags the script is unchanged: it signs in and asks which shelf audiobook to download.
+
+`--sync` does not prompt. It needs one interactive run first so `libby_config.json` contains the card, PIN, library choice, card-usage choice, and download directory, plus:
+
+```json
+"GOODREADS_USER_ID": "12345678",
+"GOODREADS_SHELF": "to-read",
+"GOODREADS_METHOD": "widget"
+```
+
+Then, for each Want to Read title:
+
+1. Skip it when the state file says it was downloaded, the part files are still in the Libation-style folder, and the loan was returned.
+2. Skip it when it is already on the Libby shelf as a waiting hold, or already marked not owned by the library.
+3. Otherwise search Libby and place an audiobook hold.
+4. When a hold is ready, or the title is available now, or it is already borrowed: borrow if needed, run the usual part download, check that `Part_01.mp3` and the rest of the parts are contiguous, then return the loan.
+
+A short download is left checked out so the next run can retry. If the files verify but the return fails, the next run only retries the return. `not_owned` stays skipped until that entry is removed from the state file.
+
+State is `libby_sync_state.json` next to the script (gitignored). It is rewritten after each title, so a killed run can be started again. Exit codes: `0` every title was handled, `1` one or more titles failed or Libby sign-in did not finish, `2` config is incomplete, `3` Goodreads could not be read.
+
+The browser stays visible (`headless` is still false). Cron or systemd has to run inside a graphical session that can open Chrome, for example a user service on a logged-in desktop:
+
+```ini
+# ~/.config/systemd/user/libby-goodreads-sync.service
+[Service]
+Type=oneshot
+WorkingDirectory=/path/to/Libby-audiobook-download
+ExecStart=/path/to/python libby_download.py --sync
+```
+
+Search, hold, borrow-from-the-title-page, and return selectors are still marked `LIVE TEST`. The decision logic, part-file check, and state file are covered by unit tests.
+
 ## Troubleshooting & Debugging
 
 * **`HEADLESS_MODE = False`**: In the `libby_download.py` script, set `HEADLESS_MODE = False` at the top of the file. This will make Playwright launch a visible browser window, allowing you to observe the automation steps and identify where issues might occur.

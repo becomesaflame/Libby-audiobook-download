@@ -421,8 +421,12 @@ def fill_gap_with_15s_skips(page, player_frame, landed_part, lo_px=None, skip_bu
             print(f"  Gap recovery: {skip_clicks}/{skip_budget} skips so far, next still-missing part is {next_expected_part()} (filling up to {landed_part - 1})")
 
 # --- Configuration Management Functions ---
-def load_config():
-    """Loads configuration from a JSON file, or prompts user if not found/incomplete."""
+def load_config(interactive=True):
+    """Loads configuration from a JSON file, or prompts user if not found/incomplete.
+
+    Sync mode passes interactive=False so a cron run never blocks on input().
+    Missing fields stay missing and the caller reports them.
+    """
     config = {}
     if os.path.exists(CONFIG_FILE):
         try:
@@ -430,16 +434,24 @@ def load_config():
                 config = json.load(f)
             print(f"Loaded configuration from {CONFIG_FILE}.")
         except json.JSONDecodeError:
-            print(f"Error reading {CONFIG_FILE}. It might be corrupted. Re-prompting for details.")
+            if interactive:
+                print(f"Error reading {CONFIG_FILE}. It might be corrupted. Re-prompting for details.")
+            else:
+                print(f"Error reading {CONFIG_FILE}. It might be corrupted.")
             config = {} # Reset config if corrupted
     else:
-        print(f"Configuration file {CONFIG_FILE} not found. Will prompt for details.")
+        if interactive:
+            print(f"Configuration file {CONFIG_FILE} not found. Will prompt for details.")
+        else:
+            print(f"Configuration file {CONFIG_FILE} not found.")
 
     # Check for required fields and prompt if missing
     # LIBRARY_CARD_USAGE_OPTION_INDEX and LIBRARY_SEARCH_RESULT_INDEX are handled dynamically in run()
     required_fields = ['LIBRARY_CARD_NUMBER', 'LIBBY_PASSWORD', 'LIBRARY', 'DOWNLOAD_DIRECTORY']
     for field in required_fields:
         if field not in config or not config[field]:
+            if not interactive:
+                continue
             if field == 'LIBRARY_CARD_NUMBER':
                 config[field] = input(f"Please enter your {field.replace('_', ' ')}: ")
             elif field == 'LIBBY_PASSWORD':
@@ -451,10 +463,11 @@ def load_config():
                 config[field] = input(f"Enter download directory (default: {default_dir}): ") or default_dir
             save_config(config) # Save after each new input
 
-    # Ensure DOWNLOAD_DIRECTORY exists
-    if not os.path.exists(config['DOWNLOAD_DIRECTORY']):
-        os.makedirs(config['DOWNLOAD_DIRECTORY'])
-        print(f"Created download directory: {config['DOWNLOAD_DIRECTORY']}")
+    # Ensure DOWNLOAD_DIRECTORY exists when we actually have one.
+    download_dir = config.get('DOWNLOAD_DIRECTORY')
+    if download_dir and not os.path.exists(download_dir):
+        os.makedirs(download_dir)
+        print(f"Created download directory: {download_dir}")
 
     return config
 
@@ -2289,12 +2302,473 @@ def handle_request(request):
 # Global variable for configuration (will be loaded in run())
 config = {}
 
-def run():
-    """Main function to execute the automation script."""
+def download_playing_audiobook(page, book_download_dir, title_metadata, selected_title, selected_author=''):
+    """Rewind and download parts for an audiobook whose Libby player is already open.
+
+    config['DOWNLOAD_DIRECTORY'] must already be the book folder. Returns how
+    many mp3 files are in that folder. This is the same forward pass the
+    interactive shelf flow uses.
+    """
+    print("Audiobook player opened. Rewinding to beginning...")
+    time.sleep(5)
+    save_snapshot(page, "player_opened")
+    screenshot_path = os.path.join(config['DOWNLOAD_DIRECTORY'], "16_after_audiobook_detail_load.png")
+    page.screenshot(path=screenshot_path)
+
+    # Navigate to the beginning of the book so the forward pass starts from Part 1.
+    # Recording is gated to strict ascending order (see handle_request), so the
+    # resume position that loaded above was ignored; Part 1 will be the first part
+    # accepted once the rewind navigation triggers it.
+    global downloads_enabled, _latest_libby_part_number_trigger
+    try:
+        player_frame_init = page.frame_locator('iframe[src*="listen.libbyapp.com"]')
+        # Wait for the player to be ready before rewinding, keyed on the Next Chapter
+        # button. That button is present throughout the book, whereas Previous Chapter
+        # is hidden at the very start - so waiting on Previous Chapter would stall for
+        # the full timeout whenever the book opens at/near the beginning.
+        try:
+            player_frame_init.locator('button[aria-label*="Next Chapter"]').first.wait_for(state='visible', timeout=PLAYWRIGHT_TIMEOUT_MS)
+        except PlaywrightTimeoutError:
+            print("Warning: player controls did not become visible within 60s; rewind may fail.")
+
+        # The initial auto-load (resume position + manifest traffic) is done. Enable
+        # the handler now so the rewind navigation's Part 1 trigger is the first
+        # thing captured - not the mid-book resume position that loaded above.
+        downloads_enabled = True
+        print("Rewind step reached: request handler enabled, capturing from Part 1 onward.")
+
+        # If Libby shows a "Recent place" history-back button pointing near the
+        # start of the book, click it to jump straight there instead of stepping
+        # back one chapter at a time.
+        try:
+            back_btn = player_frame_init.locator('button.history-bar-back-button')
+            if back_btn.count() > 0 and back_btn.first.is_visible():
+                place_text = back_btn.first.locator('.place-phrase-visual').first.text_content().strip()
+                total_sec = 0
+                for segment in place_text.split(':'):
+                    total_sec = total_sec * 60 + int(segment)
+                if total_sec == 0:
+                    print(f"History-back button offers recent place {place_text}; jumping straight to it.")
+                    back_btn.first.click(timeout=3000)
+                    time.sleep(3)
+                else:
+                    print(f"History-back button present but points to {place_text}; ignoring it.")
+        except Exception as e:
+            print(f"History-back shortcut not used: {e}")
+
+        for rewind_i in range(300):
+            try:
+                click_prev_chapter(player_frame_init, timeout=2000)
+                time.sleep(0.5)
+            except (PlaywrightTimeoutError, Exception):
+                print(f"Reached beginning of book after {rewind_i} Previous Chapter clicks.")
+                break
+        time.sleep(3)
+    except Exception as e:
+        print(f"Error rewinding to beginning: {e}")
+
+    # --- Step 3: Player Control and Forward Part Discovery ---
+    initial_parts_count = len(downloaded_parts)
+    no_new_parts_count = 0
+    MAX_NO_NEW_PARTS_ITERATIONS = 10 # Stop if no new parts found for this many clicks
+    MAX_FORWARD_CLICKS = 500 # Safety limit for forward clicks
+
+    MAX_SEEK_PROBES = 20          # Binary-search probes per missing part (resolution ~1/2^20 of the slider)
+    SEEK_TRIGGER_TIMEOUT_SEC = 12  # Max wait for a fresh part trigger after a seek probe (the player defers loading after rapid scrubs)
+    MAX_GAP_SKIP_CLICKS = 200     # Fallback 15s-skip budget floor when no seek slider is found
+    GAP_SKIP_WAIT_SEC = 2         # Wait after each seek/skip for the part trigger to fire
+
+    for i in range(MAX_FORWARD_CLICKS):
+        current_parts_count = len(downloaded_parts)
+        expected_next_part = next_expected_part()  # Next part we still need, in order
+        print(f"Forward pass iteration {i+1}. Current parts downloaded: {current_parts_count} (expect next part {expected_next_part})")
+
+        # Advance with the "Next Chapter" button only (aria-label match). This has
+        # proven reliable; the old fallback selectors (chapter-bar-next-button,
+        # 15s-skip, JS clicks) were removed because they stay present-but-hidden at
+        # the end of the book and kept the loop "advancing" forever.
+        player_frame = page.frame_locator('iframe[src*="listen.libbyapp.com"]')
+        next_chapter_btn = player_frame.locator('button[aria-label*="Next Chapter"]')
+
+        # Log the button's state every iteration so its behaviour (especially at the
+        # end of the book, where it becomes present-but-hidden) is always visible.
+        nc_count = -1
+        nc_visible = False
+        nc_aria = None
+        nc_bbox = None
+        try:
+            nc_count = next_chapter_btn.count()
+            if nc_count > 0:
+                first_btn = next_chapter_btn.first
+                nc_visible = first_btn.is_visible()
+                nc_aria = first_btn.get_attribute('aria-label')
+                nc_bbox = first_btn.bounding_box()
+        except Exception as e:
+            print(f"  [next-chapter] error reading button metadata: {e}")
+        print(f"  [next-chapter] count={nc_count} visible={nc_visible} aria-label={nc_aria!r} bbox={nc_bbox}")
+
+        # End of book: the Next Chapter button is gone or no longer visible (it stays
+        # in the DOM but hidden on the last chapter). Playback never reaches the true
+        # audio end via chapter skips, so this - not the play button's "The End"
+        # text - is our stop signal.
+        if nc_count == 0 or not nc_visible:
+            print("End of book detected: 'Next Chapter' button is not present/visible. Stopping forward pass.")
+            save_snapshot(page, "end_of_book")
+            break
+
+        button_found = False
+        try:
+            next_chapter_btn.first.click(timeout=2000)
+            print("  Clicked Next Chapter.")
+            button_found = True
+            time.sleep(5)
+        except (PlaywrightTimeoutError, Exception) as e:
+            print(f"  Next Chapter click failed despite being visible: {e}")
+            break # Treat an unclickable button as end of book
+
+        # Gap recovery: chapters can span multiple audio parts, so a Next
+        # Chapter jump can skip over the start of a part entirely (e.g. it lands
+        # on Part 6 while Part 5 was never played). Because recording is gated to
+        # ascending order, the skipped part simply never got accepted: the next
+        # expected part is still missing even though we've now seen a higher part.
+        # When that happens, step back chapter-by-chapter until the player is
+        # positioned BEFORE the missing part, then advance in 15s steps; each
+        # skipped part triggers in order and is accepted as we pass through it.
+        if button_found:
+            time.sleep(2)  # let the part trigger from the chapter jump arrive
+            landed = _last_seen_part  # highest part the player has reached so far
+            missing_part = expected_next_part
+            if landed > missing_part:
+                print(f"Gap detected: player reached Part {landed} but Part {missing_part} was skipped. Stepping back to before Part {missing_part}...")
+                save_snapshot(page, f"gap_recovery_part{missing_part}")
+                player_frame = page.frame_locator('iframe[src*="listen.libbyapp.com"]')
+                # We're sitting at the overshoot chapter's start right now: the
+                # missing part's boundary lies BEFORE this tape position. Record it
+                # as the upper bound for the seek search below.
+                gap_hi_px = tape_position_px(player_frame)
+
+                # Step back one chapter at a time until the player lands on a part
+                # earlier than the one we're missing (a single chapter back is often
+                # not enough - the skipped part can start several chapters earlier).
+                MAX_BACK_CHAPTERS = 15
+                back_clicks = 0
+                while back_clicks < MAX_BACK_CHAPTERS:
+                    try:
+                        click_prev_chapter(player_frame, timeout=3000)
+                    except (PlaywrightTimeoutError, Exception) as e:
+                        print(f"  Reached start of book while stepping back ({e}).")
+                        break
+                    back_clicks += 1
+                    time.sleep(2)
+                    if _last_seen_part and _last_seen_part < missing_part:
+                        print(f"  Stepped back {back_clicks} chapter(s) to Part {_last_seen_part}; now scanning forward for Part {missing_part}.")
+                        break
+                else:
+                    print(f"  Stepped back {back_clicks} chapters (cap reached); scanning forward from here.")
+
+                # Binary-search the seekometer tape for the missing part(s).
+                # The tape is time-linear over the whole book (2px/sec), so seeking
+                # to a tape position triggers that position's part request, and
+                # position -> part number is monotonic: each probe halves the
+                # interval. The order gate reads out the result: overshoot probes
+                # are ignored, and the probe that lands inside the target part is
+                # the expected one, so it's accepted and downloads.
+                # Search between here (known to be in a part < target after the
+                # step-back) and the overshoot chapter's start captured above.
+                lo = tape_position_px(player_frame)
+                hi = gap_hi_px
+                if hi is None:
+                    try:
+                        tape_w = player_frame.locator('.seekometer-tape').first.evaluate("el => el.getBoundingClientRect().width")
+                        hi = float(tape_w)
+                    except Exception as e:
+                        print(f"  [tape-seek] could not read tape width ({e})")
+                gap_px = (hi - lo) if (lo is not None and hi is not None and hi > lo) else None
+                seek_ok = gap_px is not None
+                if not seek_ok:
+                    print(f"  [seek-search] no usable tape bounds (lo={lo}, hi={hi}); falling back to 15s skips.")
+                elif gap_px < SMALL_GAP_PX:
+                    # Tape-search snaps ~30s and will skip a part shorter than that
+                    # (end-matter like Author/Notes/Closing is often only 1-2 min total).
+                    print(f"  Gap is only {gap_px / TAPE_PX_PER_SEC:.0f}s of audio; walking 15s instead of tape-searching.")
+                    seek_ok = False
+                if seek_ok:
+                    while next_expected_part() < landed and seek_ok:
+                        target = next_expected_part()
+                        s_lo, s_hi = lo, hi
+                        probes = 0
+                        while probes < MAX_SEEK_PROBES and next_expected_part() == target:
+                            if s_hi - s_lo < 30:  # interval down to ~15s of audio; boundary pinned
+                                print(f"  [seek-search] interval collapsed to {s_hi - s_lo:.0f}px without capturing Part {target}.")
+                                break
+                            mid = (s_lo + s_hi) / 2.0
+                            seq_before = _trigger_seq
+                            landed_px = seek_tape_to_px(page, player_frame, mid)
+                            if landed_px is None:
+                                print("  [seek-search] tape drag failed; falling back to 15s skips.")
+                                seek_ok = False
+                                break
+                            probes += 1
+                            # Wait for a FRESH trigger from this seek before classifying
+                            # the probe - a fixed short sleep can read a stale part number
+                            # and misclassify. Seeks within the already-loaded part fire
+                            # no new trigger, so on timeout the stale value IS correct.
+                            probe_deadline = time.time() + SEEK_TRIGGER_TIMEOUT_SEC
+                            while time.time() < probe_deadline and _trigger_seq == seq_before:
+                                time.sleep(0.25)
+                            fresh = _trigger_seq != seq_before
+                            if fresh:
+                                # Scrubbing fires triggers for parts merely passed over.
+                                # Wait for the stream to go quiet (2s) so we read the
+                                # trigger belonging to the tape's resting position.
+                                last_seq = _trigger_seq
+                                quiet_since = time.time()
+                                settle_deadline = time.time() + 8
+                                while time.time() < settle_deadline and (time.time() - quiet_since) < 2.0:
+                                    time.sleep(0.25)
+                                    if _trigger_seq != last_seq:
+                                        last_seq = _trigger_seq
+                                        quiet_since = time.time()
+                            cur = _last_seen_part
+                            # Classify against where the tape actually SETTLED, not the
+                            # requested midpoint - drags aren't pixel-accurate and the
+                            # tape can drift after release; narrowing by the wrong
+                            # coordinate corrupts the interval.
+                            settled_px = tape_position_px(player_frame)
+                            if settled_px is None:
+                                settled_px = landed_px
+                            print(f"  [seek-search] probe {probes}/{MAX_SEEK_PROBES}: tape_px={settled_px:.0f} (~{settled_px / TAPE_PX_PER_SEC / 60:.1f} min) -> part {cur} ({'fresh trigger' if fresh else 'no new trigger'}, target {target})")
+                            if cur < target:
+                                s_lo = max(s_lo, settled_px)
+                            elif cur > target:
+                                s_hi = min(s_hi, settled_px)
+                        if not seek_ok:
+                            break
+                        if next_expected_part() == target:
+                            print(f"  Seek search could not trigger Part {target} in {probes} probes; falling back to 15s skips.")
+                            break
+                        print(f"  Seek search captured Part {target} in {probes} probes.")
+                        lo = tape_position_px(player_frame) or lo  # continue from here for the next missing part
+
+                # Fallback when no slider was found, the gap is tiny, or the search
+                # stalled: walk 15s through the gap. Rewind first if the playhead
+                # is already past the missing part (advancing from 100% is a no-op).
+                if next_expected_part() < landed:
+                    skip_budget = MAX_GAP_SKIP_CLICKS
+                    try:
+                        nc = player_frame.locator('button[aria-label*="Next Chapter"]').first
+                        label = ""
+                        if nc.count() > 0 and nc.is_visible():
+                            label = nc.get_attribute('aria-label') or ""
+                        hours_m = re.search(r'(\d+)\s*hour', label)
+                        minutes_m = re.search(r'(\d+)\s*minute', label)
+                        total_min = (int(hours_m.group(1)) * 60 if hours_m else 0) + (int(minutes_m.group(1)) if minutes_m else 0)
+                        if total_min:
+                            skip_budget = max(skip_budget, (total_min * 60) // 15 + 20)
+                            print(f"  Chapter ahead is ~{total_min} min of audio; skip budget set to {skip_budget}.")
+                    except Exception:
+                        pass
+                    if gap_px:
+                        skip_budget = max(skip_budget, int(gap_px / TAPE_PX_PER_SEC / 15) + 40)
+                    fill_gap_with_15s_skips(
+                        page, player_frame, landed,
+                        lo_px=lo, skip_budget=skip_budget, wait_sec=GAP_SKIP_WAIT_SEC,
+                    )
+
+                if next_expected_part() < landed:
+                    print(f"  Gap recovery gave up; Part {next_expected_part()} still missing (Step 4 will retry).")
+                else:
+                    print(f"  Gap recovery done; parts up to {landed - 1} captured. Resuming chapter skips to reach Part {landed}.")
+
+                # An accepted trigger only marks the part; the browser's CDN audio
+                # fetch is still in flight. Clicking Next Chapter now can abort that
+                # fetch ("No Playwright response object"), losing the part until the
+                # Step 4 retry. Let pending downloads settle before navigating away.
+                pending = []
+                wait_deadline = time.time() + 20
+                while time.time() < wait_deadline:
+                    with active_downloads_lock:
+                        pending = sorted(p for p in found_parts if p not in downloaded_parts)
+                    if not pending:
+                        break
+                    time.sleep(1)
+                if pending:
+                    print(f"  Warning: recovered part(s) {pending} still not downloaded after 20s; Step 4 will retry them.")
+
+        if len(downloaded_parts) == current_parts_count:
+            no_new_parts_count += 1
+            print(f"No new parts detected in this iteration ({no_new_parts_count}/{MAX_NO_NEW_PARTS_ITERATIONS}).")
+            if no_new_parts_count >= MAX_NO_NEW_PARTS_ITERATIONS:
+                print("Stopping forward pass: No new parts found for several iterations.")
+                break
+        else:
+            no_new_parts_count = 0 # Reset counter if new parts were found
+
+    print(f"Forward pass complete. Total unique parts found: {len(downloaded_parts)}")
+    print(f"Highest part number downloaded: {max_part_number_found}; highest part number seen in any trigger: {max_part_number_seen}")
+
+    # --- Wait for all active downloads to complete before proceeding ---
+    print("Waiting for all active downloads to complete...")
+    while True:
+        with active_downloads_lock:
+            current_active = active_downloads_count
+        if current_active == 0:
+            print("All downloads appear to be complete.")
+            break
+        print(f"Still {current_active} downloads active. Waiting...")
+        time.sleep(5) # Wait a bit before checking again
+
+    # --- Step 4: Retrieve Missing Parts via Signed URL Extraction ---
+    print("Checking for any missing parts and attempting to retrieve them...")
+    # Range over the highest part SEEN, not just downloaded: parts skipped by
+    # chapter jumps were never accepted, so max_part_number_found alone would
+    # undercount and silently declare success with parts missing (e.g. a run
+    # that downloaded 1-8 but saw triggers for 11 is missing 9-11, not "done").
+    highest_known_part = max(max_part_number_found, max_part_number_seen)
+    missing_parts = []
+    for i in range(1, highest_known_part + 1):
+        if i not in downloaded_parts:
+            missing_parts.append(i)
+
+    if not missing_parts:
+        print("No missing parts detected. All parts downloaded successfully!")
+    else:
+        print(f"Missing parts identified: {sorted(missing_parts)}")
+
+        # These parts' triggers were accepted during the forward pass, but the
+        # audio download never completed. The order gate in handle_request keys
+        # on found_parts, so unless we evict them it would reject every re-trigger
+        # as out-of-order (expecting a part past the end of the book) and the
+        # retries below could never succeed.
+        with active_downloads_lock:
+            for p in missing_parts:
+                found_parts.discard(p)
+            _latest_libby_part_number_trigger = None
+
+        player_frame_obj = None
+        for frame in page.frames:
+            if 'listen.libbyapp.com' in frame.url:
+                player_frame_obj = frame
+                break
+
+        # Try to extract all signed spine URLs from the player's JavaScript
+        if player_frame_obj and len(_signed_spine_urls) < highest_known_part:
+            print("Extracting signed spine URLs from player...")
+            try:
+                spine_data = player_frame_obj.evaluate(r"""
+                    () => {
+                        try {
+                            var results = {};
+                            var scripts = document.querySelectorAll('script');
+                            for (var s of scripts) {
+                                var text = s.textContent || '';
+                                var matches = text.matchAll(/Part(\d+)\.mp3\?cmpt=([A-Za-z0-9+\/=%]+--[a-f0-9]+)/g);
+                                for (var m of matches) {
+                                    results[parseInt(m[1])] = m[2];
+                                }
+                            }
+                            function searchObj(obj, depth) {
+                                if (depth > 3 || !obj) return;
+                                try {
+                                    if (typeof obj === 'string' && obj.includes('cmpt=') && obj.includes('Part')) {
+                                        var m = obj.match(/Part(\d+)\.mp3\?cmpt=([A-Za-z0-9+\/=%]+--[a-f0-9]+)/);
+                                        if (m) results[parseInt(m[1])] = m[2];
+                                    }
+                                    if (typeof obj === 'object') {
+                                        for (var k in obj) {
+                                            try { searchObj(obj[k], depth + 1); } catch(e) {}
+                                        }
+                                    }
+                                } catch(e) {}
+                            }
+                            try { searchObj(window.__NEXT_DATA__, 0); } catch(e) {}
+                            try { searchObj(window.__STATE__, 0); } catch(e) {}
+                            try { searchObj(window.roster, 0); } catch(e) {}
+                            return {found: Object.keys(results).length, urls: results};
+                        } catch(e) {
+                            return {error: e.message, found: 0, urls: {}};
+                        }
+                    }
+                """)
+                print(f"  Spine URL extraction: found {spine_data.get('found', 0)} signed URLs")
+                if spine_data.get('urls'):
+                    for part_str, cmpt in spine_data['urls'].items():
+                        part_num = int(part_str)
+                        if part_num not in _signed_spine_urls and _libby_url_template:
+                            full_url = f"{_libby_url_template}Part{part_num:02d}.mp3?cmpt={cmpt}"
+                            _signed_spine_urls[part_num] = full_url
+            except Exception as e:
+                print(f"  Spine URL extraction failed: {e}")
+
+        for missing_part in sorted(missing_parts):
+            if missing_part in downloaded_parts:
+                continue
+            print(f"Attempting to retrieve missing Part {missing_part} (spine {missing_part - 1})...")
+
+            # Method 1: Fetch the signed URL directly. Audio().load() is a no-op
+            # when the player already buffered this part (typical at The End),
+            # and the order gate would reject an out-of-order re-trigger.
+            if missing_part in _signed_spine_urls and missing_part not in downloaded_parts:
+                signed_url = _signed_spine_urls[missing_part]
+                print(f"  Using signed URL for Part {missing_part}...")
+                download_part_from_signed_url(page, missing_part, signed_url)
+
+            if missing_part in downloaded_parts:
+                print(f"  Successfully retrieved Part {missing_part}!")
+            else:
+                print(f"  Failed to retrieve Part {missing_part}.")
+
+        # Method 2: 15s rewind/advance from the current playhead. Missing parts
+        # at the end of the book sit just behind The End; chapter-scanning from
+        # the start fails because Previous/Next Chapter are relabelled there.
+        still_missing = [p for p in missing_parts if p not in downloaded_parts]
+        if still_missing:
+            print(f"\n15s walk for {len(still_missing)} remaining missing parts: {still_missing}")
+            player_fl = page.frame_locator('iframe[src*="listen.libbyapp.com"]')
+            landed = max(max_part_number_seen, max(still_missing)) + 1
+            fill_gap_with_15s_skips(
+                page, player_fl, landed,
+                lo_px=None, skip_budget=MAX_GAP_SKIP_CLICKS, wait_sec=GAP_SKIP_WAIT_SEC,
+            )
+            final_missing = [p for p in missing_parts if p not in downloaded_parts]
+            if final_missing:
+                print(f"  Parts still missing after 15s walk: {final_missing}")
+            else:
+                print(f"  All parts successfully retrieved!")
+
+    print("All download attempts complete.")
+
+    downloaded_files = sorted(
+        f for f in os.listdir(book_download_dir)
+        if f.lower().endswith('.mp3')
+    )
+    title_display = title_metadata.get('title') or selected_title
+    author_display = title_metadata.get('author_name') or selected_author
+    print(f"\nDownloaded \"{title_display}\" by {author_display} ({len(downloaded_files)} parts) to: {book_download_dir}")
+
+    part_count = len(downloaded_files)
+    reset_download_state()
+    return part_count
+
+
+def run(sync=False):
+    """Main function to execute the automation script.
+
+    sync=True polls Goodreads and does not prompt. The interactive shelf
+    menu runs when sync is false.
+    """
     global config # Declare that we are using the global config variable
 
     # Load configuration at the start
-    config = load_config()
+    config = load_config(interactive=not sync)
+    if sync:
+        from libby_sync import sync_config_problems
+        problems = sync_config_problems(config)
+        if problems:
+            print("Sync mode needs a saved config. Nothing was prompted.")
+            for problem in problems:
+                print(f"  - {problem}")
+            return 2
 
     # Playwright Browser Settings - now uses HEADLESS_MODE from config
     HEADLESS_MODE = False # Keep this as False for debugging, can be moved to config later if desired
@@ -2337,7 +2811,7 @@ def run():
             except PlaywrightTimeoutError:
                 print("Error: Could not find or click the 'Yes, I Have A Library Card' button. "
                       "The page might have changed or loaded unexpectedly.")
-                return
+                return 1 if sync else None
 
             # Click "Search For A Library" button
             print("Clicking 'Search For A Library' button...")
@@ -2351,7 +2825,7 @@ def run():
             except PlaywrightTimeoutError:
                 print("Error: Could not find or click the 'Search For A Library' button. "
                       "The page might have changed or loaded unexpectedly.")
-                return
+                return 1 if sync else None
 
             # Enter library name into search field
             print(f"Entering library name: '{config['LIBRARY']}' into search field...")
@@ -2366,7 +2840,7 @@ def run():
             except PlaywrightTimeoutError:
                 print("Error: Could not find or fill the library search input field. "
                       "Please inspect the selector.")
-                return
+                return 1 if sync else None
 
             # --- Poll user for library selection from search results ---
             print("\nSearching for your library...")
@@ -2397,7 +2871,7 @@ def run():
 
                 if not library_names:
                     print("No libraries found matching your search term.")
-                    return
+                    return 1 if sync else None
 
                 print("Found the following libraries:")
                 for i, name in enumerate(library_names):
@@ -2432,10 +2906,10 @@ def run():
 
             except PlaywrightTimeoutError:
                 print("Error: Library search results did not appear in time or selector is incorrect.")
-                return
+                return 1 if sync else None
             except Exception as e:
                 print(f"An error occurred while selecting library from search results: {e}")
-                return
+                return 1 if sync else None
 
             # Click "Sign In With My Card" button
             print("Clicking 'Sign In With My Card' button...")
@@ -2449,7 +2923,7 @@ def run():
             except PlaywrightTimeoutError:
                 print("Error: Could not find or click the 'Sign In With My Card' button. "
                       "The page might have changed or loaded unexpectedly.")
-                return
+                return 1 if sync else None
 
             # --- Handle library card usage option ---
             print("\nHandling 'Where do you use your library card?' option...")
@@ -2472,7 +2946,7 @@ def run():
 
                 if not options_text:
                     print("No library card usage options found on the page.")
-                    return
+                    return 1 if sync else None
 
                 # If the option index is not in config or invalid, list the options and prompt the user
                 if 'LIBRARY_CARD_USAGE_OPTION_INDEX' not in config or \
@@ -2509,10 +2983,10 @@ def run():
 
             except PlaywrightTimeoutError as e:
                 print(f"Error: timed out during library card usage option step: {e}")
-                return
+                return 1 if sync else None
             except Exception as e:
                 print(f"An error occurred while handling library card usage options: {e}")
-                return
+                return 1 if sync else None
 
             # Enter library card number
             print(f"Entering library card number: '{config['LIBRARY_CARD_NUMBER']}' into Card Number field...")
@@ -2527,7 +3001,7 @@ def run():
             except PlaywrightTimeoutError:
                 print("Error: Could not find or fill the library card number field. "
                       "Please inspect the selector.")
-                return
+                return 1 if sync else None
 
             # Click "Next" button
             print("Clicking 'Next' button...")
@@ -2541,7 +3015,7 @@ def run():
             except PlaywrightTimeoutError:
                 print("Error: Could not find or click the 'Next' button. "
                       "The page might have changed or loaded unexpectedly.")
-                return
+                return 1 if sync else None
 
             # Enter PIN
             print(f"Entering PIN: *********** into PIN field...")
@@ -2556,7 +3030,7 @@ def run():
             except PlaywrightTimeoutError:
                 print("Error: Could not find or fill the PIN field. "
                       "Please inspect the selector.")
-                return
+                return 1 if sync else None
 
             # Click Sign In button
             print("Attempting to log in...")
@@ -2570,7 +3044,7 @@ def run():
             except PlaywrightTimeoutError:
                 print("Error: Could not find or click the 'Sign In' button. "
                       "The page might have changed or loaded unexpectedly.")
-                return
+                return 1 if sync else None
 
             # Click "Next" button (This might be a final confirmation after successful login)
             print("Clicking 'Next' button (post-login confirmation)...")
@@ -2606,7 +3080,11 @@ def run():
             except PlaywrightTimeoutError:
                 print("Error: Could not find or click the 'Shelf' button. "
                       "The footer navigation might have changed or not loaded.")
-                return
+                return 1 if sync else None
+
+            if sync:
+                from libby_sync import sync_goodreads_to_libby
+                return sync_goodreads_to_libby(page)
 
             base_download_dir = config['DOWNLOAD_DIRECTORY']
             downloaded_this_session = []
@@ -2885,443 +3363,10 @@ def run():
                     print(f"An error occurred while listing/selecting audiobooks: {e}")
                     return
     
-                print("Audiobook player opened. Rewinding to beginning...")
-                time.sleep(5)
-                save_snapshot(page, "player_opened")
-                screenshot_path = os.path.join(config['DOWNLOAD_DIRECTORY'], "16_after_audiobook_detail_load.png")
-                page.screenshot(path=screenshot_path)
-    
-                # Navigate to the beginning of the book so the forward pass starts from Part 1.
-                # Recording is gated to strict ascending order (see handle_request), so the
-                # resume position that loaded above was ignored; Part 1 will be the first part
-                # accepted once the rewind navigation triggers it.
-                global downloads_enabled, _latest_libby_part_number_trigger
-                try:
-                    player_frame_init = page.frame_locator('iframe[src*="listen.libbyapp.com"]')
-                    # Wait for the player to be ready before rewinding, keyed on the Next Chapter
-                    # button. That button is present throughout the book, whereas Previous Chapter
-                    # is hidden at the very start - so waiting on Previous Chapter would stall for
-                    # the full timeout whenever the book opens at/near the beginning.
-                    try:
-                        player_frame_init.locator('button[aria-label*="Next Chapter"]').first.wait_for(state='visible', timeout=PLAYWRIGHT_TIMEOUT_MS)
-                    except PlaywrightTimeoutError:
-                        print("Warning: player controls did not become visible within 60s; rewind may fail.")
-    
-                    # The initial auto-load (resume position + manifest traffic) is done. Enable
-                    # the handler now so the rewind navigation's Part 1 trigger is the first
-                    # thing captured - not the mid-book resume position that loaded above.
-                    downloads_enabled = True
-                    print("Rewind step reached: request handler enabled, capturing from Part 1 onward.")
-    
-                    # If Libby shows a "Recent place" history-back button pointing near the
-                    # start of the book, click it to jump straight there instead of stepping
-                    # back one chapter at a time.
-                    try:
-                        back_btn = player_frame_init.locator('button.history-bar-back-button')
-                        if back_btn.count() > 0 and back_btn.first.is_visible():
-                            place_text = back_btn.first.locator('.place-phrase-visual').first.text_content().strip()
-                            total_sec = 0
-                            for segment in place_text.split(':'):
-                                total_sec = total_sec * 60 + int(segment)
-                            if total_sec == 0:
-                                print(f"History-back button offers recent place {place_text}; jumping straight to it.")
-                                back_btn.first.click(timeout=3000)
-                                time.sleep(3)
-                            else:
-                                print(f"History-back button present but points to {place_text}; ignoring it.")
-                    except Exception as e:
-                        print(f"History-back shortcut not used: {e}")
-    
-                    for rewind_i in range(300):
-                        try:
-                            click_prev_chapter(player_frame_init, timeout=2000)
-                            time.sleep(0.5)
-                        except (PlaywrightTimeoutError, Exception):
-                            print(f"Reached beginning of book after {rewind_i} Previous Chapter clicks.")
-                            break
-                    time.sleep(3)
-                except Exception as e:
-                    print(f"Error rewinding to beginning: {e}")
-    
-                # --- Step 3: Player Control and Forward Part Discovery ---
-                initial_parts_count = len(downloaded_parts)
-                no_new_parts_count = 0
-                MAX_NO_NEW_PARTS_ITERATIONS = 10 # Stop if no new parts found for this many clicks
-                MAX_FORWARD_CLICKS = 500 # Safety limit for forward clicks
-    
-                MAX_SEEK_PROBES = 20          # Binary-search probes per missing part (resolution ~1/2^20 of the slider)
-                SEEK_TRIGGER_TIMEOUT_SEC = 12  # Max wait for a fresh part trigger after a seek probe (the player defers loading after rapid scrubs)
-                MAX_GAP_SKIP_CLICKS = 200     # Fallback 15s-skip budget floor when no seek slider is found
-                GAP_SKIP_WAIT_SEC = 2         # Wait after each seek/skip for the part trigger to fire
-    
-                for i in range(MAX_FORWARD_CLICKS):
-                    current_parts_count = len(downloaded_parts)
-                    expected_next_part = next_expected_part()  # Next part we still need, in order
-                    print(f"Forward pass iteration {i+1}. Current parts downloaded: {current_parts_count} (expect next part {expected_next_part})")
-    
-                    # Advance with the "Next Chapter" button only (aria-label match). This has
-                    # proven reliable; the old fallback selectors (chapter-bar-next-button,
-                    # 15s-skip, JS clicks) were removed because they stay present-but-hidden at
-                    # the end of the book and kept the loop "advancing" forever.
-                    player_frame = page.frame_locator('iframe[src*="listen.libbyapp.com"]')
-                    next_chapter_btn = player_frame.locator('button[aria-label*="Next Chapter"]')
-    
-                    # Log the button's state every iteration so its behaviour (especially at the
-                    # end of the book, where it becomes present-but-hidden) is always visible.
-                    nc_count = -1
-                    nc_visible = False
-                    nc_aria = None
-                    nc_bbox = None
-                    try:
-                        nc_count = next_chapter_btn.count()
-                        if nc_count > 0:
-                            first_btn = next_chapter_btn.first
-                            nc_visible = first_btn.is_visible()
-                            nc_aria = first_btn.get_attribute('aria-label')
-                            nc_bbox = first_btn.bounding_box()
-                    except Exception as e:
-                        print(f"  [next-chapter] error reading button metadata: {e}")
-                    print(f"  [next-chapter] count={nc_count} visible={nc_visible} aria-label={nc_aria!r} bbox={nc_bbox}")
-    
-                    # End of book: the Next Chapter button is gone or no longer visible (it stays
-                    # in the DOM but hidden on the last chapter). Playback never reaches the true
-                    # audio end via chapter skips, so this - not the play button's "The End"
-                    # text - is our stop signal.
-                    if nc_count == 0 or not nc_visible:
-                        print("End of book detected: 'Next Chapter' button is not present/visible. Stopping forward pass.")
-                        save_snapshot(page, "end_of_book")
-                        break
-    
-                    button_found = False
-                    try:
-                        next_chapter_btn.first.click(timeout=2000)
-                        print("  Clicked Next Chapter.")
-                        button_found = True
-                        time.sleep(5)
-                    except (PlaywrightTimeoutError, Exception) as e:
-                        print(f"  Next Chapter click failed despite being visible: {e}")
-                        break # Treat an unclickable button as end of book
-    
-                    # Gap recovery: chapters can span multiple audio parts, so a Next
-                    # Chapter jump can skip over the start of a part entirely (e.g. it lands
-                    # on Part 6 while Part 5 was never played). Because recording is gated to
-                    # ascending order, the skipped part simply never got accepted: the next
-                    # expected part is still missing even though we've now seen a higher part.
-                    # When that happens, step back chapter-by-chapter until the player is
-                    # positioned BEFORE the missing part, then advance in 15s steps; each
-                    # skipped part triggers in order and is accepted as we pass through it.
-                    if button_found:
-                        time.sleep(2)  # let the part trigger from the chapter jump arrive
-                        landed = _last_seen_part  # highest part the player has reached so far
-                        missing_part = expected_next_part
-                        if landed > missing_part:
-                            print(f"Gap detected: player reached Part {landed} but Part {missing_part} was skipped. Stepping back to before Part {missing_part}...")
-                            save_snapshot(page, f"gap_recovery_part{missing_part}")
-                            player_frame = page.frame_locator('iframe[src*="listen.libbyapp.com"]')
-                            # We're sitting at the overshoot chapter's start right now: the
-                            # missing part's boundary lies BEFORE this tape position. Record it
-                            # as the upper bound for the seek search below.
-                            gap_hi_px = tape_position_px(player_frame)
-    
-                            # Step back one chapter at a time until the player lands on a part
-                            # earlier than the one we're missing (a single chapter back is often
-                            # not enough - the skipped part can start several chapters earlier).
-                            MAX_BACK_CHAPTERS = 15
-                            back_clicks = 0
-                            while back_clicks < MAX_BACK_CHAPTERS:
-                                try:
-                                    click_prev_chapter(player_frame, timeout=3000)
-                                except (PlaywrightTimeoutError, Exception) as e:
-                                    print(f"  Reached start of book while stepping back ({e}).")
-                                    break
-                                back_clicks += 1
-                                time.sleep(2)
-                                if _last_seen_part and _last_seen_part < missing_part:
-                                    print(f"  Stepped back {back_clicks} chapter(s) to Part {_last_seen_part}; now scanning forward for Part {missing_part}.")
-                                    break
-                            else:
-                                print(f"  Stepped back {back_clicks} chapters (cap reached); scanning forward from here.")
-    
-                            # Binary-search the seekometer tape for the missing part(s).
-                            # The tape is time-linear over the whole book (2px/sec), so seeking
-                            # to a tape position triggers that position's part request, and
-                            # position -> part number is monotonic: each probe halves the
-                            # interval. The order gate reads out the result: overshoot probes
-                            # are ignored, and the probe that lands inside the target part is
-                            # the expected one, so it's accepted and downloads.
-                            # Search between here (known to be in a part < target after the
-                            # step-back) and the overshoot chapter's start captured above.
-                            lo = tape_position_px(player_frame)
-                            hi = gap_hi_px
-                            if hi is None:
-                                try:
-                                    tape_w = player_frame.locator('.seekometer-tape').first.evaluate("el => el.getBoundingClientRect().width")
-                                    hi = float(tape_w)
-                                except Exception as e:
-                                    print(f"  [tape-seek] could not read tape width ({e})")
-                            gap_px = (hi - lo) if (lo is not None and hi is not None and hi > lo) else None
-                            seek_ok = gap_px is not None
-                            if not seek_ok:
-                                print(f"  [seek-search] no usable tape bounds (lo={lo}, hi={hi}); falling back to 15s skips.")
-                            elif gap_px < SMALL_GAP_PX:
-                                # Tape-search snaps ~30s and will skip a part shorter than that
-                                # (end-matter like Author/Notes/Closing is often only 1-2 min total).
-                                print(f"  Gap is only {gap_px / TAPE_PX_PER_SEC:.0f}s of audio; walking 15s instead of tape-searching.")
-                                seek_ok = False
-                            if seek_ok:
-                                while next_expected_part() < landed and seek_ok:
-                                    target = next_expected_part()
-                                    s_lo, s_hi = lo, hi
-                                    probes = 0
-                                    while probes < MAX_SEEK_PROBES and next_expected_part() == target:
-                                        if s_hi - s_lo < 30:  # interval down to ~15s of audio; boundary pinned
-                                            print(f"  [seek-search] interval collapsed to {s_hi - s_lo:.0f}px without capturing Part {target}.")
-                                            break
-                                        mid = (s_lo + s_hi) / 2.0
-                                        seq_before = _trigger_seq
-                                        landed_px = seek_tape_to_px(page, player_frame, mid)
-                                        if landed_px is None:
-                                            print("  [seek-search] tape drag failed; falling back to 15s skips.")
-                                            seek_ok = False
-                                            break
-                                        probes += 1
-                                        # Wait for a FRESH trigger from this seek before classifying
-                                        # the probe - a fixed short sleep can read a stale part number
-                                        # and misclassify. Seeks within the already-loaded part fire
-                                        # no new trigger, so on timeout the stale value IS correct.
-                                        probe_deadline = time.time() + SEEK_TRIGGER_TIMEOUT_SEC
-                                        while time.time() < probe_deadline and _trigger_seq == seq_before:
-                                            time.sleep(0.25)
-                                        fresh = _trigger_seq != seq_before
-                                        if fresh:
-                                            # Scrubbing fires triggers for parts merely passed over.
-                                            # Wait for the stream to go quiet (2s) so we read the
-                                            # trigger belonging to the tape's resting position.
-                                            last_seq = _trigger_seq
-                                            quiet_since = time.time()
-                                            settle_deadline = time.time() + 8
-                                            while time.time() < settle_deadline and (time.time() - quiet_since) < 2.0:
-                                                time.sleep(0.25)
-                                                if _trigger_seq != last_seq:
-                                                    last_seq = _trigger_seq
-                                                    quiet_since = time.time()
-                                        cur = _last_seen_part
-                                        # Classify against where the tape actually SETTLED, not the
-                                        # requested midpoint - drags aren't pixel-accurate and the
-                                        # tape can drift after release; narrowing by the wrong
-                                        # coordinate corrupts the interval.
-                                        settled_px = tape_position_px(player_frame)
-                                        if settled_px is None:
-                                            settled_px = landed_px
-                                        print(f"  [seek-search] probe {probes}/{MAX_SEEK_PROBES}: tape_px={settled_px:.0f} (~{settled_px / TAPE_PX_PER_SEC / 60:.1f} min) -> part {cur} ({'fresh trigger' if fresh else 'no new trigger'}, target {target})")
-                                        if cur < target:
-                                            s_lo = max(s_lo, settled_px)
-                                        elif cur > target:
-                                            s_hi = min(s_hi, settled_px)
-                                    if not seek_ok:
-                                        break
-                                    if next_expected_part() == target:
-                                        print(f"  Seek search could not trigger Part {target} in {probes} probes; falling back to 15s skips.")
-                                        break
-                                    print(f"  Seek search captured Part {target} in {probes} probes.")
-                                    lo = tape_position_px(player_frame) or lo  # continue from here for the next missing part
-    
-                            # Fallback when no slider was found, the gap is tiny, or the search
-                            # stalled: walk 15s through the gap. Rewind first if the playhead
-                            # is already past the missing part (advancing from 100% is a no-op).
-                            if next_expected_part() < landed:
-                                skip_budget = MAX_GAP_SKIP_CLICKS
-                                try:
-                                    nc = player_frame.locator('button[aria-label*="Next Chapter"]').first
-                                    label = ""
-                                    if nc.count() > 0 and nc.is_visible():
-                                        label = nc.get_attribute('aria-label') or ""
-                                    hours_m = re.search(r'(\d+)\s*hour', label)
-                                    minutes_m = re.search(r'(\d+)\s*minute', label)
-                                    total_min = (int(hours_m.group(1)) * 60 if hours_m else 0) + (int(minutes_m.group(1)) if minutes_m else 0)
-                                    if total_min:
-                                        skip_budget = max(skip_budget, (total_min * 60) // 15 + 20)
-                                        print(f"  Chapter ahead is ~{total_min} min of audio; skip budget set to {skip_budget}.")
-                                except Exception:
-                                    pass
-                                if gap_px:
-                                    skip_budget = max(skip_budget, int(gap_px / TAPE_PX_PER_SEC / 15) + 40)
-                                fill_gap_with_15s_skips(
-                                    page, player_frame, landed,
-                                    lo_px=lo, skip_budget=skip_budget, wait_sec=GAP_SKIP_WAIT_SEC,
-                                )
-    
-                            if next_expected_part() < landed:
-                                print(f"  Gap recovery gave up; Part {next_expected_part()} still missing (Step 4 will retry).")
-                            else:
-                                print(f"  Gap recovery done; parts up to {landed - 1} captured. Resuming chapter skips to reach Part {landed}.")
-    
-                            # An accepted trigger only marks the part; the browser's CDN audio
-                            # fetch is still in flight. Clicking Next Chapter now can abort that
-                            # fetch ("No Playwright response object"), losing the part until the
-                            # Step 4 retry. Let pending downloads settle before navigating away.
-                            pending = []
-                            wait_deadline = time.time() + 20
-                            while time.time() < wait_deadline:
-                                with active_downloads_lock:
-                                    pending = sorted(p for p in found_parts if p not in downloaded_parts)
-                                if not pending:
-                                    break
-                                time.sleep(1)
-                            if pending:
-                                print(f"  Warning: recovered part(s) {pending} still not downloaded after 20s; Step 4 will retry them.")
-    
-                    if len(downloaded_parts) == current_parts_count:
-                        no_new_parts_count += 1
-                        print(f"No new parts detected in this iteration ({no_new_parts_count}/{MAX_NO_NEW_PARTS_ITERATIONS}).")
-                        if no_new_parts_count >= MAX_NO_NEW_PARTS_ITERATIONS:
-                            print("Stopping forward pass: No new parts found for several iterations.")
-                            break
-                    else:
-                        no_new_parts_count = 0 # Reset counter if new parts were found
-    
-                print(f"Forward pass complete. Total unique parts found: {len(downloaded_parts)}")
-                print(f"Highest part number downloaded: {max_part_number_found}; highest part number seen in any trigger: {max_part_number_seen}")
-    
-                # --- Wait for all active downloads to complete before proceeding ---
-                print("Waiting for all active downloads to complete...")
-                while True:
-                    with active_downloads_lock:
-                        current_active = active_downloads_count
-                    if current_active == 0:
-                        print("All downloads appear to be complete.")
-                        break
-                    print(f"Still {current_active} downloads active. Waiting...")
-                    time.sleep(5) # Wait a bit before checking again
-    
-                # --- Step 4: Retrieve Missing Parts via Signed URL Extraction ---
-                print("Checking for any missing parts and attempting to retrieve them...")
-                # Range over the highest part SEEN, not just downloaded: parts skipped by
-                # chapter jumps were never accepted, so max_part_number_found alone would
-                # undercount and silently declare success with parts missing (e.g. a run
-                # that downloaded 1-8 but saw triggers for 11 is missing 9-11, not "done").
-                highest_known_part = max(max_part_number_found, max_part_number_seen)
-                missing_parts = []
-                for i in range(1, highest_known_part + 1):
-                    if i not in downloaded_parts:
-                        missing_parts.append(i)
-    
-                if not missing_parts:
-                    print("No missing parts detected. All parts downloaded successfully!")
-                else:
-                    print(f"Missing parts identified: {sorted(missing_parts)}")
-    
-                    # These parts' triggers were accepted during the forward pass, but the
-                    # audio download never completed. The order gate in handle_request keys
-                    # on found_parts, so unless we evict them it would reject every re-trigger
-                    # as out-of-order (expecting a part past the end of the book) and the
-                    # retries below could never succeed.
-                    with active_downloads_lock:
-                        for p in missing_parts:
-                            found_parts.discard(p)
-                        _latest_libby_part_number_trigger = None
-    
-                    player_frame_obj = None
-                    for frame in page.frames:
-                        if 'listen.libbyapp.com' in frame.url:
-                            player_frame_obj = frame
-                            break
-    
-                    # Try to extract all signed spine URLs from the player's JavaScript
-                    if player_frame_obj and len(_signed_spine_urls) < highest_known_part:
-                        print("Extracting signed spine URLs from player...")
-                        try:
-                            spine_data = player_frame_obj.evaluate(r"""
-                                () => {
-                                    try {
-                                        var results = {};
-                                        var scripts = document.querySelectorAll('script');
-                                        for (var s of scripts) {
-                                            var text = s.textContent || '';
-                                            var matches = text.matchAll(/Part(\d+)\.mp3\?cmpt=([A-Za-z0-9+\/=%]+--[a-f0-9]+)/g);
-                                            for (var m of matches) {
-                                                results[parseInt(m[1])] = m[2];
-                                            }
-                                        }
-                                        function searchObj(obj, depth) {
-                                            if (depth > 3 || !obj) return;
-                                            try {
-                                                if (typeof obj === 'string' && obj.includes('cmpt=') && obj.includes('Part')) {
-                                                    var m = obj.match(/Part(\d+)\.mp3\?cmpt=([A-Za-z0-9+\/=%]+--[a-f0-9]+)/);
-                                                    if (m) results[parseInt(m[1])] = m[2];
-                                                }
-                                                if (typeof obj === 'object') {
-                                                    for (var k in obj) {
-                                                        try { searchObj(obj[k], depth + 1); } catch(e) {}
-                                                    }
-                                                }
-                                            } catch(e) {}
-                                        }
-                                        try { searchObj(window.__NEXT_DATA__, 0); } catch(e) {}
-                                        try { searchObj(window.__STATE__, 0); } catch(e) {}
-                                        try { searchObj(window.roster, 0); } catch(e) {}
-                                        return {found: Object.keys(results).length, urls: results};
-                                    } catch(e) {
-                                        return {error: e.message, found: 0, urls: {}};
-                                    }
-                                }
-                            """)
-                            print(f"  Spine URL extraction: found {spine_data.get('found', 0)} signed URLs")
-                            if spine_data.get('urls'):
-                                for part_str, cmpt in spine_data['urls'].items():
-                                    part_num = int(part_str)
-                                    if part_num not in _signed_spine_urls and _libby_url_template:
-                                        full_url = f"{_libby_url_template}Part{part_num:02d}.mp3?cmpt={cmpt}"
-                                        _signed_spine_urls[part_num] = full_url
-                        except Exception as e:
-                            print(f"  Spine URL extraction failed: {e}")
-    
-                    for missing_part in sorted(missing_parts):
-                        if missing_part in downloaded_parts:
-                            continue
-                        print(f"Attempting to retrieve missing Part {missing_part} (spine {missing_part - 1})...")
-    
-                        # Method 1: Fetch the signed URL directly. Audio().load() is a no-op
-                        # when the player already buffered this part (typical at The End),
-                        # and the order gate would reject an out-of-order re-trigger.
-                        if missing_part in _signed_spine_urls and missing_part not in downloaded_parts:
-                            signed_url = _signed_spine_urls[missing_part]
-                            print(f"  Using signed URL for Part {missing_part}...")
-                            download_part_from_signed_url(page, missing_part, signed_url)
-    
-                        if missing_part in downloaded_parts:
-                            print(f"  Successfully retrieved Part {missing_part}!")
-                        else:
-                            print(f"  Failed to retrieve Part {missing_part}.")
-    
-                    # Method 2: 15s rewind/advance from the current playhead. Missing parts
-                    # at the end of the book sit just behind The End; chapter-scanning from
-                    # the start fails because Previous/Next Chapter are relabelled there.
-                    still_missing = [p for p in missing_parts if p not in downloaded_parts]
-                    if still_missing:
-                        print(f"\n15s walk for {len(still_missing)} remaining missing parts: {still_missing}")
-                        player_fl = page.frame_locator('iframe[src*="listen.libbyapp.com"]')
-                        landed = max(max_part_number_seen, max(still_missing)) + 1
-                        fill_gap_with_15s_skips(
-                            page, player_fl, landed,
-                            lo_px=None, skip_budget=MAX_GAP_SKIP_CLICKS, wait_sec=GAP_SKIP_WAIT_SEC,
-                        )
-                        final_missing = [p for p in missing_parts if p not in downloaded_parts]
-                        if final_missing:
-                            print(f"  Parts still missing after 15s walk: {final_missing}")
-                        else:
-                            print(f"  All parts successfully retrieved!")
-    
-                print("All download attempts complete.")
-    
-                downloaded_files = sorted(
-                    f for f in os.listdir(book_download_dir)
-                    if f.lower().endswith('.mp3')
-                )
                 title_display = title_metadata.get('title') or selected_title
-                author_display = title_metadata.get('author_name') or selected_author
-                print(f"\nDownloaded \"{title_display}\" by {author_display} ({len(downloaded_files)} parts) to: {book_download_dir}")
-
+                download_playing_audiobook(
+                    page, book_download_dir, title_metadata, selected_title, selected_author,
+                )
                 downloaded_this_session.append(title_display)
                 reset_download_state()
                 config['DOWNLOAD_DIRECTORY'] = base_download_dir
@@ -3393,9 +3438,24 @@ def main(argv=None):
             'GOODREADS_METHOD) and exit. Does not sign in to Libby.'
         ),
     )
+    parser.add_argument(
+        '--sync',
+        action='store_true',
+        help=(
+            'Poll the configured Goodreads shelf, place Libby audiobook holds, '
+            'download titles that are available or already borrowed, verify the '
+            'part files, and return the loans. Does not prompt. Safe to rerun.'
+        ),
+    )
     args = parser.parse_args(argv)
+    if args.list_goodreads and args.sync:
+        print('Pass either --list-goodreads or --sync, not both.')
+        return 2
     if args.list_goodreads:
         return cmd_list_goodreads()
+    if args.sync:
+        code = run(sync=True)
+        return code if isinstance(code, int) else 1
     run()
     return 0
 
