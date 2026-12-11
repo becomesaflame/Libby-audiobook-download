@@ -461,7 +461,7 @@ class TestSyncLoanCap(unittest.TestCase):
         self.assertEqual(self.summary['deferred'], 1)
 
     def test_under_limit_borrows_normally(self):
-        place, _b, _d = self._run(9, place_result={
+        place, _b, _d = self._run(8, place_result={
             'status': ld.HOLD_PLACED, 'title': 'Dune', 'author': 'Frank Herbert'})
         self.assertNotIn('allow_borrow', place.call_args.kwargs)
 
@@ -568,3 +568,121 @@ class TestPlayerReady(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class TestReserves(unittest.TestCase):
+    def test_reserve_config(self):
+        self.assertEqual(ld.reserve_holds_from_config({}), 1)
+        self.assertEqual(ld.reserve_loans_from_config({}), 1)
+        self.assertEqual(ld.reserve_holds_from_config({'LIBBY_RESERVE_HOLDS': '2'}), 2)
+        self.assertEqual(ld.reserve_loans_from_config({'LIBBY_RESERVE_LOANS': 0}), 0)
+        self.assertEqual(ld.reserve_loans_from_config({'LIBBY_RESERVE_LOANS': 'x'}), 1)
+        self.assertEqual(ld.hold_limit_from_config({}), 10)
+
+    def test_parse_hold_counts(self):
+        self.assertEqual(ld.parse_hold_counts('2 of 10 loans 3 of 10 holds'), (3, 10))
+        self.assertIsNone(ld.parse_hold_counts('-- of -- holds'))
+
+    def test_borrow_sheet_keeps_one_loan_free(self):
+        page = CircPage('confirm', loans='9 of 10 loans')
+        with patch('libby_download.time.sleep', _no_sleep):
+            self.assertEqual(ld._confirm_circ_action(page, 'borrow'), ld.CIRC_LOAN_CAP)
+        self.assertFalse(any('circ-confirm-button' in c for c in page.clicks))
+        page = CircPage('confirm', loans='8 of 10 loans')
+        with patch('libby_download.time.sleep', _no_sleep):
+            self.assertEqual(ld._confirm_circ_action(page, 'borrow'), ld.CIRC_CONFIRMED)
+
+    def test_hold_sheet_keeps_one_hold_free(self):
+        class HoldPage(CircPage):
+            def __init__(self, holds):
+                super().__init__('confirm')
+                self.holds = holds
+
+            def element_for(self, selector):
+                if 'library-card-spoken-counts' in selector:
+                    return f'3 of 10 loans {self.holds}'
+                return super().element_for(selector)
+
+        page = HoldPage('9 of 10 holds')
+        with patch('libby_download.time.sleep', _no_sleep):
+            self.assertEqual(ld._confirm_circ_action(page, 'hold', hold_guard=lambda: True), ld.CIRC_HOLD_RESERVED)
+        self.assertFalse(any('circ-confirm-button' in c for c in page.clicks))
+        page = HoldPage('8 of 10 holds')
+        with patch('libby_download.time.sleep', _no_sleep):
+            self.assertEqual(ld._confirm_circ_action(page, 'hold', hold_guard=lambda: True), ld.CIRC_CONFIRMED)
+        # Without the guard (other callers) the hold sheet is not limited.
+        page = HoldPage('9 of 10 holds')
+        with patch('libby_download.time.sleep', _no_sleep):
+            self.assertEqual(ld._confirm_circ_action(page, 'hold'), ld.CIRC_CONFIRMED)
+
+
+class ShelfCountPage:
+    def __init__(self, holds):
+        self.holds = holds
+
+    def locator(self, selector):
+        page = self
+
+        class L:
+            def count(self):
+                return 1 if 'holds-count' in selector else 0
+
+            @property
+            def first(self):
+                return self
+
+            def text_content(self):
+                return str(page.holds)
+
+            def inner_text(self, timeout=None):
+                return ''
+        return L()
+
+
+class TestSyncHoldReserve(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.state_path = os.path.join(self._tmp.name, 'state.json')
+        self.state = {'version': 1, 'completed': {}, 'holds': {}, 'skipped': {}, 'errors': {}}
+        self.summary = {'skip_done': 0, 'waiting': 0, 'placed': 0, 'downloaded': 0,
+                        'returned': 0, 'not_owned': 0, 'deferred': 0, 'failed': 0}
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _run(self, holds_on_shelf, place_result=None, loans=0):
+        page = ShelfCountPage(holds_on_shelf)
+
+        def place(page, title, author='', allow_borrow=True, hold_guard=None):
+            self.guard_allowed = hold_guard() if hold_guard else None
+            if place_result is not None:
+                return place_result
+            if hold_guard and not hold_guard():
+                return {'status': ld.HOLD_DEFERRED_HOLDS, 'title': title, 'author': author}
+            return {'status': ld.HOLD_PLACED, 'title': title, 'author': author}
+
+        with patch('libby_sync.navigate_to_shelf', return_value=True), \
+                patch('libby_sync._loan_entries', return_value=[]), \
+                patch('libby_sync._collect_hold_entries', return_value=[]), \
+                patch('libby_sync.count_shelf_loans', return_value=loans), \
+                patch('libby_sync.place_audiobook_hold', side_effect=place):
+            _sync_one_book(page, 'Dune', 'Frank Herbert', self.state, self.state_path, self.summary)
+        return self.guard_allowed
+
+    def test_hold_placed_while_two_slots_free(self):
+        self.assertTrue(self._run(8))
+        self.assertEqual(self.summary['placed'], 1)
+
+    def test_hold_deferred_when_it_would_use_the_last_slot(self):
+        self.assertFalse(self._run(9))
+        self.assertEqual(self.summary['deferred'], 1)
+        self.assertEqual(self.summary['placed'], 0)
+        rec = self.state['deferred'][book_sync_key('Dune', 'Frank Herbert')]
+        self.assertEqual(rec['reason'], 'hold slot reserved')
+
+    def test_loan_reserve_defers_available_now_at_nine_loans(self):
+        self._run(2, loans=9, place_result={'status': ld.HOLD_DEFERRED, 'title': 'Dune',
+                                            'author': 'Frank Herbert', 'detail': 'x'})
+        rec = self.state['deferred'][book_sync_key('Dune', 'Frank Herbert')]
+        self.assertEqual(rec['reason'], 'loan slot reserved')
+        self.assertEqual(self.summary['deferred'], 1)

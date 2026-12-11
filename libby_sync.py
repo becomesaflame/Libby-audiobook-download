@@ -18,6 +18,7 @@ from libby_download import (
     HOLD_ALREADY_ON_HOLD,
     HOLD_BORROWED,
     HOLD_DEFERRED,
+    HOLD_DEFERRED_HOLDS,
     HOLD_NOT_OWNED,
     HOLD_PLACED,
     PlaywrightTimeoutError,
@@ -31,8 +32,12 @@ from libby_download import (
     click_open_audiobook,
     collect_shelf_audiobook_holds,
     count_shelf_loans,
+    hold_limit_from_config,
     loan_limit_from_config,
     page_is_alive,
+    reserve_holds_from_config,
+    reserve_loans_from_config,
+    shelf_hold_counts,
     display_name_to_file_as,
     download_cover_image,
     download_playing_audiobook,
@@ -469,9 +474,26 @@ def _sync_one_book(page, title, author, state, state_path, summary,
         state['deferred'].pop(key, None)
     loan_limit = loan_limit_from_config(getattr(ld, 'config', None))
     loan_count = count_shelf_loans(page) if action in ('borrow', 'place_hold') else None
-    at_loan_cap = loan_count is not None and loan_count >= loan_limit
+    loan_reserve = reserve_loans_from_config(getattr(ld, 'config', None))
+    at_loan_cap = loan_count is not None and loan_count >= loan_limit - loan_reserve
     if loan_count is not None:
-        print(f"  Loans on shelf: {loan_count} of {loan_limit}.")
+        print(f"  Loans on shelf: {loan_count} of {loan_limit} ({loan_reserve} kept free).")
+    hold_guard = None
+    if action == 'place_hold':
+        hold_reserve = reserve_holds_from_config(getattr(ld, 'config', None))
+        hold_counts = shelf_hold_counts(page)
+        hold_limit = (hold_counts[1] if hold_counts and hold_counts[1] else None) \
+            or hold_limit_from_config(getattr(ld, 'config', None))
+        if hold_counts is not None:
+            print(f"  Holds on shelf: {hold_counts[0]} of {hold_limit} ({hold_reserve} kept free).")
+
+        def hold_guard():
+            fresh = shelf_hold_counts(page)
+            if fresh is None:
+                return True  # the hold sheet's own count is checked before confirming
+            return fresh[0] < hold_limit - hold_reserve
+
+        holds_full = hold_counts is not None and hold_counts[0] >= hold_limit - hold_reserve
 
     if action == 'skip_done':
         summary['skip_done'] += 1
@@ -527,7 +549,8 @@ def _sync_one_book(page, title, author, state, state_path, summary,
         return
     if action == 'borrow' and at_loan_cap:
         print("  Hold is ready, but the loan limit is reached. Leaving it for a later pass.")
-        _record_deferred(state, key, title, author, 'ready hold; loan limit reached', state_path, summary)
+        _record_deferred(state, key, title, author, 'ready hold; loan slot reserved', state_path, summary,
+                         reason='loan slot reserved')
         return
     if action == 'borrow':
         if not navigate_to_shelf(page):
@@ -567,9 +590,9 @@ def _sync_one_book(page, title, author, state, state_path, summary,
     if at_loan_cap:
         # Holds do not count against the loan limit, so a hold is still placed
         # when the title is checked out. An available-now title is deferred.
-        result = place_audiobook_hold(page, title, author, allow_borrow=False)
+        result = place_audiobook_hold(page, title, author, allow_borrow=False, hold_guard=hold_guard)
     else:
-        result = place_audiobook_hold(page, title, author)
+        result = place_audiobook_hold(page, title, author, hold_guard=hold_guard)
     status = result.get('status')
     matched_title = result.get('title') or title
     matched_author = result.get('author') or author
@@ -594,7 +617,14 @@ def _sync_one_book(page, title, author, state, state_path, summary,
         _clear_not_owned(state, key)
         _record_deferred(
             state, key, result.get('title') or title, result.get('author') or author,
-            result.get('detail') or 'loan limit reached', state_path, summary,
+            result.get('detail') or 'loan slot reserved', state_path, summary,
+            reason='loan slot reserved',
+        )
+        return
+    if status == HOLD_DEFERRED_HOLDS:
+        _record_deferred(
+            state, key, result.get('title') or title, result.get('author') or author,
+            'hold slot reserved', state_path, summary, reason='hold slot reserved',
         )
         return
     if isinstance(state.get('deferred'), dict):
@@ -639,12 +669,12 @@ def _sync_one_book(page, title, author, state, state_path, summary,
     summary['failed'] += 1
 
 
-def _record_deferred(state, key, title, author, detail, state_path, summary):
-    """Remember a borrow skipped for the loan limit. Retried on the next pass."""
+def _record_deferred(state, key, title, author, detail, state_path, summary, reason='loan slot reserved'):
+    """Remember a borrow or hold skipped to keep a slot free. Retried on the next pass."""
     state.setdefault('deferred', {})[key] = {
         'title': title,
         'author': author,
-        'reason': 'loan_limit',
+        'reason': reason,
         'detail': detail,
         'updated_at': _utc_now(),
     }

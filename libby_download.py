@@ -1395,6 +1395,9 @@ CIRC_NO_CONFIRM = 'no_confirm'
 CIRC_LOAN_CAP = 'loan_cap'
 DEFAULT_LOAN_LIMIT = 10
 _LOAN_COUNT_RE = re.compile(r'(\d+)\s+of\s+(\d+)\s+loans', re.IGNORECASE)
+_HOLD_COUNT_RE = re.compile(r'(\d+)\s+of\s+(\d+)\s+holds', re.IGNORECASE)
+DEFAULT_HOLD_LIMIT = 10
+CIRC_HOLD_RESERVED = 'hold_reserved'
 
 
 def parse_loan_counts(text):
@@ -1409,6 +1412,97 @@ def parse_loan_counts(text):
         if best is None or pair[0] > best[0]:
             best = pair
     return best
+
+
+def parse_hold_counts(text):
+    """(used, limit) from Libby's "2 of 10 holds" card text, or None."""
+    best = None
+    for used, limit in _HOLD_COUNT_RE.findall(text or ''):
+        pair = (int(used), int(limit))
+        if best is None or pair[0] > best[0]:
+            best = pair
+    return best
+
+
+def _reserve_from_config(name, cfg=None):
+    cfg = config if cfg is None else cfg
+    try:
+        value = int((cfg or {}).get(name, 1))
+    except (TypeError, ValueError, AttributeError):
+        value = 1
+    return max(0, value)
+
+
+def reserve_holds_from_config(cfg=None):
+    """Hold slots kept free (LIBBY_RESERVE_HOLDS, default 1)."""
+    return _reserve_from_config('LIBBY_RESERVE_HOLDS', cfg)
+
+
+def reserve_loans_from_config(cfg=None):
+    """Loan slots kept free for instant borrows (LIBBY_RESERVE_LOANS, default 1)."""
+    return _reserve_from_config('LIBBY_RESERVE_LOANS', cfg)
+
+
+def hold_limit_from_config(cfg=None):
+    cfg = config if cfg is None else cfg
+    try:
+        value = int((cfg or {}).get('LIBBY_HOLD_LIMIT') or DEFAULT_HOLD_LIMIT)
+    except (TypeError, ValueError, AttributeError):
+        value = DEFAULT_HOLD_LIMIT
+    return value if value > 0 else DEFAULT_HOLD_LIMIT
+
+
+def _shelf_nav_count(page, kind):
+    try:
+        loc = page.locator(f'.screen-shelf-collation-nav-{kind}-count')
+        if loc.count() == 0:
+            return None
+        text = normalize_text(loc.first.text_content() or '')
+        m = re.search(r'\d+', text)
+        return int(m.group(0)) if m else None
+    except Exception:
+        return None
+
+
+def shelf_hold_counts(page):
+    """(holds, limit or None) from the open shelf, or None when unreadable.
+
+    The shelf summary shows a Holds count (all formats). The limit comes from
+    a "N of M holds" card text when the page shows one.
+    """
+    count = _shelf_nav_count(page, 'holds')
+    if count is None:
+        try:
+            count = int(page.locator('.title-list-tiles .title-tile.data-tile-class_hold').count())
+        except Exception:
+            return None
+    limit = None
+    try:
+        counts = parse_hold_counts(page.locator('body').inner_text(timeout=2000))
+        if counts:
+            limit = counts[1]
+            count = max(count, counts[0])
+    except Exception:
+        pass
+    return count, limit
+
+
+def circ_hold_counts(page):
+    """Hold counts shown on the open hold sheet, or None when not readable."""
+    try:
+        spoken = page.locator('.library-card-spoken-counts')
+        texts = []
+        for i in range(min(spoken.count(), 6)):
+            try:
+                texts.append(spoken.nth(i).inner_text(timeout=1000))
+            except Exception:
+                continue
+        counts = parse_hold_counts(' '.join(texts))
+        if counts:
+            return counts
+        return parse_hold_counts(page.locator('body').inner_text(timeout=2000))
+    except Exception:
+        return None
 
 
 def loan_limit_from_config(cfg=None):
@@ -1477,7 +1571,7 @@ def _settle(page):
 
 
 def _confirm_circ_action(page, verb, loan_limit=None, max_continue=3, max_try_again=2,
-                         max_setup_waits=240):
+                         max_setup_waits=240, hold_guard=None):
     """Finish Libby's borrow/hold sheet. Returns CIRC_CONFIRMED, CIRC_NO_CONFIRM or CIRC_LOAN_CAP.
 
     Clicks through the partner-library "Checking" screen (Continue) and
@@ -1496,11 +1590,20 @@ def _confirm_circ_action(page, verb, loan_limit=None, max_continue=3, max_try_ag
                 if verb == 'borrow':
                     counts = circ_loan_counts(page)
                     limit = loan_limit or (counts[1] if counts else None) or loan_limit_from_config()
+                    reserve = reserve_loans_from_config()
                     if counts:
                         print(f"  Loans on the card: {counts[0]} of {counts[1]}.")
-                    if counts and counts[0] >= min(limit, counts[1]):
-                        print(f"  Loan limit reached ({counts[0]} of {counts[1]}); not borrowing.")
+                    if counts and counts[0] >= min(limit, counts[1]) - reserve:
+                        print(f"  Loan limit reached for automatic borrows ({counts[0]} of {counts[1]}, "
+                              f"{reserve} kept free); not borrowing.")
                         return CIRC_LOAN_CAP
+                if verb == 'hold' and hold_guard is not None:
+                    counts = circ_hold_counts(page)
+                    if counts:
+                        print(f"  Holds on the card: {counts[0]} of {counts[1]}.")
+                        if counts[0] >= counts[1] - reserve_holds_from_config():
+                            print("  Placing this hold would use the reserved hold slot; not placing it.")
+                            return CIRC_HOLD_RESERVED
                 print(f"Confirming {verb}...")
                 confirm.first.scroll_into_view_if_needed()
                 confirm.first.click(timeout=PLAYWRIGHT_TIMEOUT_MS)
@@ -2501,7 +2604,7 @@ def _search_and_open_audiobook(page, title, author):
     return None, last_status
 
 
-def place_audiobook_hold(page, title, author='', allow_borrow=True):
+def place_audiobook_hold(page, title, author='', allow_borrow=True, hold_guard=None):
     """Search Libby for an audiobook and place a hold.
 
     ``author`` disambiguates. Only audiobook-format results are eligible.
@@ -2519,6 +2622,11 @@ def place_audiobook_hold(page, title, author='', allow_borrow=True):
     * ``available_now`` — Borrow was the right action but did not complete.
     * ``deferred_loan_cap`` — available now, but the card is at its loan
       limit (or ``allow_borrow`` is False), so nothing was borrowed.
+    * ``deferred_hold_reserved`` — placing the hold would use the hold slot
+      kept free (``hold_guard``), so no hold was placed.
+
+    ``hold_guard`` is a callable returning True when a new hold may be placed.
+    It is checked just before Place Hold is clicked.
     * ``not_found`` / ``ambiguous`` / ``failed`` / ``unknown``.
 
     LIVE TEST: search, filter, and title-page selectors. See the
@@ -2601,6 +2709,9 @@ def place_audiobook_hold(page, title, author='', allow_borrow=True):
         save_snapshot(page, "hold_action_unknown")
         return hold_result(HOLD_UNKNOWN, matched_title, matched_author, body[:240])
 
+    if hold_guard is not None and not hold_guard():
+        print(f"  Not placing a hold on '{matched_title}': it would use the reserved hold slot.")
+        return hold_result(HOLD_DEFERRED_HOLDS, matched_title, matched_author, 'hold slot reserved')
     print(f"Clicking Place Hold for '{matched_title}'...")
     if not _click_first_visible_selector(click_scope, LIBBY_PLACE_HOLD_SELECTORS):
         print(f"  Place Hold control was not clickable for '{matched_title}'.")
@@ -2612,8 +2723,10 @@ def place_audiobook_hold(page, title, author='', allow_borrow=True):
         pass
     time.sleep(2)
     save_snapshot(page, "after_place_hold_click")
-    _confirm_circ_action(page, 'hold')
+    confirmed = _confirm_circ_action(page, 'hold', hold_guard=hold_guard)
     save_snapshot(page, "after_hold_confirm")
+    if confirmed == CIRC_HOLD_RESERVED:
+        return hold_result(HOLD_DEFERRED_HOLDS, matched_title, matched_author, 'hold slot reserved')
 
     wait_sec = min(30, PLAYWRIGHT_TIMEOUT_MS / 1000.0)
     deadline = time.time() + wait_sec
@@ -2854,6 +2967,7 @@ HOLD_FAILED = 'failed'
 HOLD_UNKNOWN = 'unknown'
 HOLD_CAN_PLACE = 'can_place'
 HOLD_DEFERRED = 'deferred_loan_cap'
+HOLD_DEFERRED_HOLDS = 'deferred_hold_reserved'
 
 
 def hold_result(status, title='', author='', detail=''):
