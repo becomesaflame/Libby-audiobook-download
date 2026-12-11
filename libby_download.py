@@ -2244,6 +2244,7 @@ def collect_libby_search_entries(page, audiobook_filter_applied=False):
             'author': author_text,
             'format': fmt,
             'index': i,
+            'title_id': extract_title_id_from_tile(tile) or '',
         })
     return entries
 
@@ -2589,7 +2590,14 @@ def _search_and_open_audiobook(page, title, author):
             print("  Results container missing after the page settled. Will retry.")
             return None, HOLD_FAILED
         entries = collect_libby_search_entries(page, audiobook_filter_applied=filtered)
-        chosen, status = pick_audiobook_search_result(entries, title, author)
+        override = edition_override_for(title, author)
+        forced = [e for e in entries if override and str(e.get('title_id') or '') == override
+                  and (e.get('format') or '') == 'audiobook']
+        if forced:
+            chosen, status = forced[0], 'match'
+            print(f"  Edition override: using OverDrive id {override}.")
+        else:
+            chosen, status = pick_audiobook_search_result(entries, title, author)
         if status == HOLD_AMBIGUOUS:
             print(f"  More than one audiobook matched '{query}'. Not guessing.")
             return None, HOLD_AMBIGUOUS
@@ -3055,6 +3063,27 @@ def matching_entries(entries, title, author=''):
     if authored:
         return authored
     return [entry for entry in title_hits if not entry.get('author')]
+
+
+def edition_override_for(title, author='', cfg=None):
+    """OverDrive media id chosen for this Goodreads title, or ''.
+
+    LIBBY_EDITION_OVERRIDES maps a title key ("the unwanteds|mcmann", the same
+    key the sync state uses) or the plain title to a media id.
+    """
+    cfg = config if cfg is None else cfg
+    overrides = (cfg or {}).get('LIBBY_EDITION_OVERRIDES') if isinstance(cfg, dict) else None
+    if not isinstance(overrides, dict):
+        return ''
+    title_key = re.sub(r'[^a-z0-9]+', ' ', normalize_text(title).lower()).strip()
+    last = author_last_name(author) if author else ''
+    wanted = {f'{title_key}|{last}', title_key, normalize_text(title).lower()}
+    for key, value in overrides.items():
+        k = normalize_text(str(key)).lower()
+        k_norm = re.sub(r'[^a-z0-9|]+', ' ', k).strip()
+        if k in wanted or k_norm in wanted or re.sub(r'\s*\|\s*', '|', k_norm) in wanted:
+            return str(value).strip()
+    return ''
 
 
 def pick_audiobook_search_result(results, title, author=''):

@@ -6,6 +6,7 @@ import json
 import os
 import tempfile
 import unittest
+import unittest.mock
 from unittest.mock import patch
 
 import libby_download as ld
@@ -686,3 +687,39 @@ class TestSyncHoldReserve(unittest.TestCase):
         rec = self.state['deferred'][book_sync_key('Dune', 'Frank Herbert')]
         self.assertEqual(rec['reason'], 'loan slot reserved')
         self.assertEqual(self.summary['deferred'], 1)
+
+
+class TestEditionOverride(unittest.TestCase):
+    ENTRIES = [
+        {'title': 'The Unwanteds', 'author': 'Lisa McMann', 'format': 'audiobook', 'index': 0, 'title_id': '2038255'},
+        {'title': 'The Unwanteds', 'author': 'Lisa McMann', 'format': 'audiobook', 'index': 1, 'title_id': '534859'},
+    ]
+
+    def test_two_editions_are_ambiguous_without_override(self):
+        _row, status = ld.pick_audiobook_search_result(self.ENTRIES, 'The Unwanteds', 'Lisa McMann')
+        self.assertEqual(status, ld.HOLD_AMBIGUOUS)
+
+    def test_override_lookup(self):
+        cfg = {'LIBBY_EDITION_OVERRIDES': {'The Unwanteds|mcmann': '534859'}}
+        self.assertEqual(ld.edition_override_for('The Unwanteds', 'Lisa McMann', cfg), '534859')
+        self.assertEqual(ld.edition_override_for('The Unwanteds', 'McMann, Lisa', cfg), '534859')
+        self.assertEqual(ld.edition_override_for('Dune', 'Frank Herbert', cfg), '')
+        self.assertEqual(ld.edition_override_for('The Unwanteds', 'Lisa McMann', {}), '')
+
+    def _search(self, cfg):
+        scope = unittest.mock.MagicMock()
+        with patch.object(ld, 'config', cfg), \
+                patch('libby_download._run_one_search', return_value=('results', True)), \
+                patch('libby_download._search_result_scope', return_value=scope), \
+                patch('libby_download.collect_libby_search_entries', return_value=[dict(e) for e in self.ENTRIES]):
+            return ld._search_and_open_audiobook(object(), 'The Unwanteds', 'Lisa McMann')
+
+    def test_search_picks_the_overridden_edition(self):
+        chosen, status = self._search({'LIBBY_EDITION_OVERRIDES': {'The Unwanteds|mcmann': '534859'}})
+        self.assertEqual(status, 'match')
+        self.assertEqual(chosen['title_id'], '534859')
+        self.assertEqual(chosen['index'], 1)
+
+    def test_search_stays_ambiguous_without_override(self):
+        _chosen, status = self._search({})
+        self.assertEqual(status, ld.HOLD_AMBIGUOUS)
