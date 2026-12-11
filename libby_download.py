@@ -69,6 +69,87 @@ def log_only(msg):
         except Exception:
             pass
 
+
+# --- HTTP with timeouts ---------------------------------------------------------
+# requests' timeout is per socket operation. When the box was suspended at
+# ~21:20 ET on 2026-12-10 and restored at ~22:07, the Part 15 download sat in
+# the TLS handshake of a dead connection for the whole time, with its 60s
+# timeout never firing. So every call also has a wall-clock limit, enforced
+# from a helper thread that shuts the connection's socket down.
+HTTP_TIMEOUT = (15, 60)  # (connect, read) seconds
+
+
+class HttpDeadlineExceeded(requests.exceptions.Timeout):
+    """The whole request took longer than its wall-clock limit."""
+
+
+def _shutdown_response_socket(response):
+    """Best effort: unblock a thread stuck reading or handshaking on this response."""
+    import socket as _socket
+    candidates = []
+    raw = getattr(response, 'raw', None)
+    for obj in (raw, getattr(raw, '_fp', None), getattr(getattr(raw, '_fp', None), 'fp', None)):
+        sock = getattr(obj, '_sock', None) or getattr(obj, 'sock', None)
+        if sock is not None:
+            candidates.append(sock)
+    conn = getattr(raw, '_connection', None)
+    if getattr(conn, 'sock', None) is not None:
+        candidates.append(conn.sock)
+    for sock in candidates:
+        try:
+            sock.shutdown(_socket.SHUT_RDWR)
+        except Exception:
+            pass
+        try:
+            sock.close()
+        except Exception:
+            pass
+    return bool(candidates)
+
+
+def http_get(url, deadline_s=300, retries=2, retry_wait_s=3, **kwargs):
+    """requests.get with (connect, read) timeouts, a wall-clock deadline, and retries.
+
+    Returns a response whose body has been read. Raises the last
+    requests exception when every attempt fails.
+    """
+    kwargs.setdefault('timeout', HTTP_TIMEOUT)
+    last_error = None
+    for attempt in range(1, retries + 2):
+        holder = {}
+        done = threading.Event()
+
+        def worker():
+            try:
+                response = requests.get(url, stream=True, **kwargs)
+                holder['response'] = response
+                response.content  # read the body here, under the deadline
+                holder['ok'] = True
+            except Exception as exc:  # reported by the caller thread
+                holder['error'] = exc
+            finally:
+                done.set()
+
+        thread = threading.Thread(target=worker, daemon=True)
+        thread.start()
+        if not done.wait(deadline_s):
+            _shutdown_response_socket(holder.get('response'))
+            done.wait(2)
+            last_error = HttpDeadlineExceeded(
+                f'request exceeded its {deadline_s}s wall-clock limit')
+        elif 'error' in holder:
+            last_error = holder['error']
+            if not isinstance(last_error, (requests.exceptions.Timeout,
+                                           requests.exceptions.ConnectionError,
+                                           requests.exceptions.ChunkedEncodingError)):
+                raise last_error
+        else:
+            return holder['response']
+        if attempt <= retries:
+            print(f"  HTTP attempt {attempt} failed ({type(last_error).__name__}: {last_error}); retrying...")
+            time.sleep(retry_wait_s)
+    raise last_error
+
 # --- Testing Configuration ---
 AUTO_SELECT_FIRST_AUDIOBOOK = True  # Set to False for manual selection
 
@@ -1641,10 +1722,12 @@ def build_libby_search_url(query, library_key='', audiobook_only=True):
 
 
 def _thunder_get(url):
-    response = requests.get(
+    response = http_get(
         url,
         headers={'Accept': 'application/json', 'User-Agent': 'libby-goodreads-sync'},
-        timeout=20,
+        timeout=(10, 20),
+        deadline_s=60,
+        retries=1,
     )
     try:
         body = response.json()
@@ -3281,7 +3364,7 @@ def download_cover_image(cover_url, dest_dir):
     if not cover_url:
         return None
     try:
-        response = requests.get(cover_url, timeout=30)
+        response = http_get(cover_url, deadline_s=120, retries=1)
         response.raise_for_status()
         content_type = (response.headers.get('content-type') or '').lower()
         if 'png' in content_type:
@@ -3567,7 +3650,7 @@ def handle_request(request):
             try:
                 probe_headers = {k: v for k, v in request.headers.items() if k.lower() != "range"}
                 probe_headers["Range"] = "bytes=0-0"
-                probe = requests.get(cdn_audio_url, headers=probe_headers, timeout=30)
+                probe = http_get(cdn_audio_url, headers=probe_headers, deadline_s=60, retries=1)
                 content_range = probe.headers.get("content-range", "")
                 if "/" in content_range:
                     remote_size = int(content_range.rsplit("/", 1)[-1])
@@ -3597,7 +3680,7 @@ def handle_request(request):
             download_headers = {k: v for k, v in request.headers.items() if k.lower() != "range"}
             download_headers["Range"] = "bytes=0-"
             # Set a timeout for the requests call to prevent indefinite hangs
-            download_response = requests.get(cdn_audio_url, headers=download_headers, timeout=60) # 60 seconds timeout
+            download_response = http_get(cdn_audio_url, headers=download_headers, deadline_s=300, retries=2)
 
             content_length = len(download_response.content)
             print(f"  Requests.get() Response Body Size: {content_length} bytes for Part {part_number}")
@@ -3627,8 +3710,8 @@ def handle_request(request):
                     print("  (403 Forbidden: Access denied. This might indicate an issue with session or token.)")
                 elif content_length == 0:
                     print("  (Empty response body received. This is unexpected for an actual audio part.)")
-        except requests.exceptions.Timeout:
-            print(f"  TimeoutError: requests.get() for Part {part_number} did not finish within 60 seconds.")
+        except requests.exceptions.Timeout as e_timeout:
+            print(f"  TimeoutError: requests.get() for Part {part_number} timed out: {e_timeout}")
         except requests.exceptions.RequestException as e:
             print(f"  Requests Error: An error occurred during requests.get() for Part {part_number}: {e}")
         except Exception as e:

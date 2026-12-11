@@ -377,7 +377,11 @@ def _default_get(url, attempts=GET_ATTEMPTS, backoff=GET_BACKOFF_SECONDS, sleep=
     between tries. The last error is re-raised so the caller can report that
     Goodreads could not be read.
     """
-    request = request or requests.get
+    if request is None:
+        from libby_download import http_get
+        def request(url, **kw):
+            kw.pop('timeout', None)
+            return http_get(url, timeout=(10, 30), deadline_s=90, retries=0, **kw)
     last_exc = None
     for attempt in range(1, attempts + 1):
         try:
