@@ -80,7 +80,7 @@ Before running the script, ensure you have the following installed:
     ```
 
 2.  **First Run Configuration**:
-    * The first time you run the script, it will prompt you for your `LIBRARY_CARD_NUMBER`, `LIBBY_PASSWORD` (PIN), `LIBRARY` name (e.g., "Boston Public Library"), and `DOWNLOAD_DIRECTORY`.
+    * The first time you run the script, it will prompt you for your `LIBRARY_CARD_NUMBER`, `LIBBY_PASSWORD` (PIN), `LIBRARY` name (e.g., "Example Public Library"), and `DOWNLOAD_DIRECTORY`.
     * It will also dynamically fetch and list options for "Where do you use your library card?" and ask you to select one by number.
     * This information will be saved to `libby_config.json` in the same directory as the script. **Do not share this file.**
 
@@ -154,8 +154,11 @@ With no flags the script is unchanged: it signs in and asks which shelf audioboo
 ```json
 "GOODREADS_USER_ID": "12345678",
 "GOODREADS_SHELF": "to-read",
-"GOODREADS_METHOD": "widget"
+"GOODREADS_METHOD": "widget",
+"LIBBY_LIBRARY_KEY": "your-library-key"
 ```
+
+`LIBBY_LIBRARY_KEY` is optional. It is the slug in `https://libbyapp.com/library/<key>`. When it is set, every catalog search uses `/search/<key>/search/query-<text>/format-audiobook/page-1`. When it is omitted, `--sync` reads the signed-in Libby URL and localStorage, then `libby_library_key` in `libby_sync_state.json`, then OverDrive (`https://thunder.api.overdrive.com/v2/libraries/<candidate>`, which returns `preferredKey`). If no key turns up, `--sync` stops once and does not search each title. A search URL is never built without a key. Before the Libby UI, that same API can tell whether the audiobook is owned and available; borrowing and holds still happen in Libby.
 
 Then, for each Want to Read title, with no prompt and no confirm flag:
 
@@ -167,6 +170,14 @@ Then, for each Want to Read title, with no prompt and no confirm flag:
 6. If the library does not carry it, record `last_checked` in `libby_sync_state.json` and do not search that title again until `--recheck-days` (default 30, or `LIBBY_RECHECK_DAYS` when the flag is omitted). The next search borrows it if it is available, or places a hold if it is carried but unavailable.
 
 A short download is left checked out so the next run can retry. If the files verify but the return fails, the next run only retries the return. A not-carried title is not skipped forever: after the recheck interval it is searched again. There is no dry-run and no "ask before borrowing" switch. Libby's own Borrow / Place Hold confirm button is still clicked, because that is how the site completes the action.
+
+An empty shelf (no loans and no holds) is a normal shelf, not an error. Search, borrow, and hold do not require a shelf tile to exist. The library card is logged as its last 4 digits only. The log line for the PIN is `PIN: set`.
+
+Catalog search opens `https://libbyapp.com/search/<library>/search/query-<text>/format-audiobook/page-1` when the library slug is known, so a second title does not depend on the search box still being on screen. Results are read only after the loading spinner is gone and a search-results container (or Libby's own no-results text) is visible. A timeout or a still-loading page is a retry, not "not owned," and does not start the 30-day clock. Diagnostic screenshots (`01_initial_load.png` and the rest) go to `./debug`, not the audiobooks folder.
+
+Pass `--limit N` with `--sync` to process only the first N Want to Read titles, for example `python libby_download.py --sync --limit 5` for a first live test. Goodreads read timeouts and connection errors are retried 3 times (5 s, then 15 s); if the shelf still cannot be read the pass exits 3.
+
+Search results are read from the search-route tile list (`.chaining-group.title-list.title-list-tiles`). The page counts as ready once tiles or Libby's "No results" copy are showing; a spinner only counts while it is actually on screen (not `aria-hidden`, nonzero size, not the mini-player). Each matching audiobook tile is acted on in place: **Borrow** borrows now, **Place Hold** places a hold, **Notify Me** (or no audiobook tile once the search has settled) is "not carried" and starts the 30-day recheck.
 
 State is `libby_sync_state.json` next to the script (gitignored). It is rewritten after each title, so a killed run can be started again. Exit codes: `0` every title was handled, `1` one or more titles failed or Libby sign-in did not finish, `2` config is incomplete, `3` Goodreads could not be read.
 
@@ -181,6 +192,27 @@ ExecStart=/path/to/python libby_download.py --sync
 ```
 
 Search, hold, borrow-from-the-title-page, and return selectors are still marked `LIVE TEST`. The decision logic, part-file check, and state file are covered by unit tests.
+
+## Audiobooks root
+
+Part files are written under a Libation-style folder inside one root directory. Precedence:
+
+1. `--audiobooks-root`
+2. `LIBBY_AUDIOBOOKS_ROOT`
+3. `LIBBY_DOWNLOAD_DIRECTORY`
+4. `AUDIOBOOKS_ROOT` in `libby_config.json`
+5. `DOWNLOAD_DIRECTORY` in `libby_config.json`
+6. `./Libby_Audiobook_Downloads` when none of those are set (the same default as before)
+
+```json
+"AUDIOBOOKS_ROOT": "/mnt/nephila/audiobooks"
+```
+
+```bash
+python libby_download.py --sync --audiobooks-root /mnt/nephila/audiobooks
+```
+
+`/mnt/nephila/audiobooks` is an example of the ShareSync-synced audiobooks share once it is mounted on the machine that runs the script. The script only writes files there. A CLI or environment override is not written back over a saved `DOWNLOAD_DIRECTORY`.
 
 ## Troubleshooting & Debugging
 

@@ -348,6 +348,29 @@ class TestSyncLoopHoldAndBorrow(unittest.TestCase):
         download_fn.assert_called_once()
         self.assertEqual(summary['downloaded'], 1)
 
+    def test_search_failure_does_not_start_the_recheck_clock(self):
+        stamp = (self.now - timedelta(days=31)).strftime('%Y-%m-%dT%H:%M:%SZ')
+        state = self._state(skipped={
+            self.key: {'reason': 'not_owned', 'last_checked': stamp},
+        })
+        summary, place, _download, _return_fn, _borrow = self._run(state, place_result={
+            'status': 'failed', 'title': 'Dune', 'author': 'Frank Herbert',
+            'detail': 'search results did not finish loading',
+        })
+        place.assert_called_once()
+        self.assertEqual(summary['failed'], 1)
+        self.assertEqual(summary['not_owned'], 0)
+        self.assertEqual(state['skipped'][self.key]['last_checked'], stamp)
+        self.assertNotIn('last_checked', state['errors'][self.key])
+
+    def test_settled_not_found_does_not_start_the_recheck_clock(self):
+        state = self._state()
+        summary, _place, _download, _return_fn, _borrow = self._run(state, place_result={
+            'status': 'not_found', 'title': 'Dune', 'author': 'Frank Herbert', 'detail': '',
+        })
+        self.assertEqual(summary['failed'], 1)
+        self.assertNotIn(self.key, state['skipped'])
+
     def test_waiting_hold_does_not_place_another(self):
         state = self._state()
         summary, place, download_fn, _return_fn, borrow_fn = self._run(
