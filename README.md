@@ -186,9 +186,23 @@ Holds and borrows click Libby's own confirm button. That is the site finishing t
 
 Search opens `https://libbyapp.com/search/<library-key>/search/query-<text>/format-audiobook/page-1`. Before that, the OverDrive media API can say whether the audiobook is owned and available. Borrowing and holds still happen in Libby. Results are read from the search-route tile list after the page has settled. A matching tile is acted on in place: Borrow, Place Hold, or Notify Me. Notify Me, or no audiobook tile once the search has settled, counts as not carried.
 
+### Automatic and manual modes
+
+`--sync` is automatic. When several audiobook editions match one title and author, a recorded edition or `LIBBY_EDITION_OVERRIDES` still pins one edition. Otherwise the edition policy applies: borrow the first edition that is available now, or else place a hold on every edition that fits in the hold reserve, and cancel the other holds once one is granted. The loan reserve still defers a borrow that would use the free loan slot. Each of these decisions is a log line starting with `[edition]`, with the title and the OverDrive id.
+
+Manual mode is for an edition you borrowed yourself. It never borrows or places a hold. It checks that your pick is already on loan, then downloads it, verifies it, and returns it.
+
+```bash
+python libby_download.py --manual "Title" --author "Author" --list-only
+python libby_download.py --manual "Title" --author "Author" --pick N
+python libby_download.py --manual "Title" --author "Author" --media-id ID
+```
+
+It uses its own display (`--display`, default `:67`) and writes `libby_manual.log`, so it can run beside the sync loop.
+
 ### Choosing an edition
 
-When more than one audiobook matches, the sync does not guess. Precedence is the book's own record in `libby_sync_state.json`, then `LIBBY_EDITION_OVERRIDES`, then normal matching. Set or clear that record without signing in:
+When more than one audiobook matches, automatic mode uses the edition policy unless a pick is already recorded. Precedence is the book's own record in `libby_sync_state.json`, then `LIBBY_EDITION_OVERRIDES`, then that policy. A manual-mode download overrides an automatic pick by writing that record. Set or clear a record without signing in:
 
 ```bash
 python libby_download.py --set-edition "The Unwanteds" --author "Lisa McMann" --media-id 534859
