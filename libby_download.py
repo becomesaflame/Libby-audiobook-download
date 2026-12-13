@@ -2590,13 +2590,15 @@ def _search_and_open_audiobook(page, title, author):
             print("  Results container missing after the page settled. Will retry.")
             return None, HOLD_FAILED
         entries = collect_libby_search_entries(page, audiobook_filter_applied=filtered)
-        override = edition_override_for(title, author)
+        override, source = resolve_edition_override(title, author)
         forced = [e for e in entries if override and str(e.get('title_id') or '') == override
                   and (e.get('format') or '') == 'audiobook']
         if forced:
             chosen, status = forced[0], 'match'
-            print(f"  Edition override: using OverDrive id {override}.")
+            print(f"  Edition override ({source}): using OverDrive id {override}.")
         else:
+            if override:
+                print(f"  Edition override ({source}) {override} is not among these results. Matching normally.")
             chosen, status = pick_audiobook_search_result(entries, title, author)
         if status == HOLD_AMBIGUOUS:
             print(f"  More than one audiobook matched '{query}'. Not guessing.")
@@ -3065,25 +3067,60 @@ def matching_entries(entries, title, author=''):
     return [entry for entry in title_hits if not entry.get('author')]
 
 
-def edition_override_for(title, author='', cfg=None):
-    """OverDrive media id chosen for this Goodreads title, or ''.
+# Per-book edition choices, shared with libby_sync's in-memory state["editions"]
+# (the same dict object, set at the start of a sync pass). Keys are
+# book_sync_key values such as "the unwanteds|mcmann"; values are
+# {"media_id": "534859", "chosen_at": ..., "note": ...}.
+BOOK_EDITIONS = {}
 
-    LIBBY_EDITION_OVERRIDES maps a title key ("the unwanteds|mcmann", the same
-    key the sync state uses) or the plain title to a media id.
+
+def set_book_editions(editions):
+    """Point edition lookups at the sync state's editions dict (kept by reference)."""
+    global BOOK_EDITIONS
+    BOOK_EDITIONS = editions if isinstance(editions, dict) else {}
+
+
+def resolve_edition_override(title, author='', cfg=None, editions=None):
+    """OverDrive media id chosen for this Goodreads title, and where it came from.
+
+    Returns ('534859', 'book record') or ('534859', 'config') or ('', '').
+    Order: 1. the book's own record (the "editions" section of the sync state,
+    keyed like "the unwanteds|mcmann"), 2. the LIBBY_EDITION_OVERRIDES map in
+    the config file (a fallback for bulk or shared setups), 3. nothing, which
+    leaves normal matching.
     """
+    title_key = re.sub(r'[^a-z0-9]+', ' ', normalize_text(title).lower()).strip()
+    last = author_last_name(author) if author else ''
+    book_key = f'{title_key}|{last}'
+    editions = BOOK_EDITIONS if editions is None else editions
+    record = editions.get(book_key) if isinstance(editions, dict) else None
+    if isinstance(record, dict):
+        media_id = str(record.get('media_id') or '').strip()
+    else:
+        media_id = str(record or '').strip() if record else ''
+    if media_id:
+        return media_id, 'book record'
     cfg = config if cfg is None else cfg
     overrides = (cfg or {}).get('LIBBY_EDITION_OVERRIDES') if isinstance(cfg, dict) else None
     if not isinstance(overrides, dict):
-        return ''
-    title_key = re.sub(r'[^a-z0-9]+', ' ', normalize_text(title).lower()).strip()
-    last = author_last_name(author) if author else ''
-    wanted = {f'{title_key}|{last}', title_key, normalize_text(title).lower()}
+        return '', ''
+    wanted = {book_key, title_key, normalize_text(title).lower()}
     for key, value in overrides.items():
         k = normalize_text(str(key)).lower()
         k_norm = re.sub(r'[^a-z0-9|]+', ' ', k).strip()
         if k in wanted or k_norm in wanted or re.sub(r'\s*\|\s*', '|', k_norm) in wanted:
-            return str(value).strip()
-    return ''
+            media_id = str(value).strip()
+            if media_id:
+                return media_id, 'config'
+    return '', ''
+
+
+def edition_override_for(title, author='', cfg=None):
+    """OverDrive media id chosen for this Goodreads title, or ''.
+
+    See resolve_edition_override for the precedence (book record, then config).
+    """
+    return resolve_edition_override(title, author, cfg)[0]
 
 
 def pick_audiobook_search_result(results, title, author=''):
@@ -5151,6 +5188,34 @@ def cmd_list_goodreads():
     return code
 
 
+def cmd_edition(args):
+    """--set-edition / --clear-edition: edit the editions section of the sync state."""
+    from libby_sync import SYNC_STATE_FILE, book_sync_key, clear_book_edition, set_book_edition
+    if args.set_edition is not None and args.clear_edition is not None:
+        print('Pass either --set-edition or --clear-edition, not both.')
+        return 2
+    try:
+        if args.set_edition is not None:
+            if not args.media_id:
+                print('--set-edition needs --media-id.')
+                return 2
+            key = set_book_edition(
+                args.set_edition, args.author, args.media_id, note=args.edition_note,
+            )
+            print(f"Recorded edition {args.media_id} for '{args.set_edition}' under "
+                  f"{key!r} in {SYNC_STATE_FILE}.")
+            return 0
+        key = book_sync_key(args.clear_edition, args.author)
+        if clear_book_edition(args.clear_edition, args.author):
+            print(f"Cleared the recorded edition for {key!r}.")
+        else:
+            print(f"No recorded edition for {key!r}. Nothing changed.")
+        return 0
+    except ValueError as exc:
+        print(exc)
+        return 2
+
+
 def main(argv=None):
     """CLI entry. No flags keeps the interactive Libby download flow."""
     parser = argparse.ArgumentParser(description='Download Libby audiobooks.')
@@ -5200,7 +5265,40 @@ def main(argv=None):
             'directory, or ./Libby_Audiobook_Downloads when that is unset too.'
         ),
     )
+    parser.add_argument(
+        '--set-edition',
+        metavar='TITLE',
+        default=None,
+        help=(
+            'Record the audiobook edition to use for TITLE in that book\'s own '
+            'sync-state record. Needs --media-id; --author is strongly advised. '
+            'Does not sign in to Libby. A running pass picks it up before its next book.'
+        ),
+    )
+    parser.add_argument(
+        '--clear-edition',
+        metavar='TITLE',
+        default=None,
+        help='Remove the edition recorded for TITLE (use --author as with --set-edition).',
+    )
+    parser.add_argument(
+        '--author',
+        default='',
+        help='Goodreads author for --set-edition / --clear-edition (only the last name is keyed).',
+    )
+    parser.add_argument(
+        '--media-id',
+        default=None,
+        help='OverDrive media id of the chosen audiobook edition, for --set-edition.',
+    )
+    parser.add_argument(
+        '--edition-note',
+        default='',
+        help='Optional note stored with --set-edition (for example the narrator).',
+    )
     args = parser.parse_args(argv)
+    if args.set_edition is not None or args.clear_edition is not None:
+        return cmd_edition(args)
     if args.list_goodreads and args.sync:
         print('Pass either --list-goodreads or --sync, not both.')
         return 2
@@ -5223,7 +5321,12 @@ def main(argv=None):
 
 
 # --- How to Run ---
-if __name__ == "__main__":
+if __name__ == "__main__" and any(
+        a.split('=')[0] in ('--set-edition', '--clear-edition') for a in sys.argv[1:]
+    ):
+    # Edition bookkeeping only edits the state file. Leave the run log alone.
+    sys.exit(main())
+elif __name__ == "__main__":
     with open(RUN_LOG_FILE, 'w') as _log:
         _log_file = _log
         sys.stdout = _Tee(sys.__stdout__, _log)

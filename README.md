@@ -193,6 +193,39 @@ ExecStart=/path/to/python libby_download.py --sync
 
 Search, hold, borrow-from-the-title-page, and return selectors are still marked `LIVE TEST`. The decision logic, part-file check, and state file are covered by unit tests.
 
+## Choosing an edition
+
+Libby's search tiles do not show narrator, publisher, or abridgement, so when more than one audiobook edition matches a Goodreads title the sync does not guess. It logs the title as ambiguous and tries it again on the next pass. You choose the edition by giving the **OverDrive media id** (the number in the title's Libby/OverDrive URL).
+
+**Per-book record (primary).** The pick is stored in that book's own record in the sync state file (`libby_sync_state.json`), in a top-level `editions` section next to `completed`, `holds`, `skipped`, and `errors`. Because it sits beside the buckets, it survives the book moving between them.
+
+```json
+"editions": {
+  "the unwanteds|mcmann": {
+    "media_id": "534859",
+    "chosen_at": "2026-12-13T20:10:00Z",
+    "note": "Simon Jones"
+  }
+}
+```
+
+The key is the same `title|author-last-name` key the other buckets use. Record or remove a pick with the command line (run it from the folder that holds the state file):
+
+```bash
+python libby_download.py --set-edition "The Unwanteds" --author "Lisa McMann" --media-id 534859 --edition-note "Simon Jones"
+python libby_download.py --clear-edition "The Unwanteds" --author "Lisa McMann"
+```
+
+These only edit the state file; they do not sign in to Libby. It is safe to run them while a sync pass is running: the file is written atomically under a lock, the pass saves its own progress without overwriting the `editions` section, and the pass re-reads it before each book.
+
+**Config map (fallback).** For bulk or shared setups you can still list picks in `libby_config.json`. The map keys are a title key (`"the unwanteds|mcmann"`) or the plain title:
+
+```json
+"LIBBY_EDITION_OVERRIDES": {"The Unwanteds|mcmann": "534859"}
+```
+
+**Precedence:** the book's own record, then `LIBBY_EDITION_OVERRIDES`, then normal matching. The log says which one was used, for example `Edition override (book record): using OverDrive id 534859.` or `(config)`. If the chosen id is not among the search results, normal matching runs instead.
+
 ## Audiobooks root
 
 Part files are written under a Libation-style folder inside one root directory. Precedence:

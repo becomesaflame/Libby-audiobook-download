@@ -7,3 +7,5 @@ debug/
 Libby_Audiobook_Downloads/
 __pycache__/
 *.pyc
+*.lock
+*.tmp

@@ -6,6 +6,8 @@ Search, borrow, and return selectors those helpers use are marked LIVE TEST
 in libby_download.py and have not been run against a signed-in session.
 """
 
+import contextlib
+import fcntl
 import json
 import os
 import re
@@ -169,7 +171,7 @@ def completed_download_still_present(record):
 
 
 def empty_sync_state():
-    return {'version': 1, 'completed': {}, 'holds': {}, 'skipped': {}, 'errors': {}}
+    return {'version': 1, 'completed': {}, 'holds': {}, 'skipped': {}, 'errors': {}, 'editions': {}}
 
 
 def load_sync_state(path=None):
@@ -183,17 +185,128 @@ def load_sync_state(path=None):
     for key in ('completed', 'holds', 'skipped', 'errors'):
         if not isinstance(data.get(key), dict):
             data[key] = {}
+    if not isinstance(data.get('editions'), dict):
+        data['editions'] = {}
     data.setdefault('version', 1)
+    data[EDITIONS_LOADED] = set(data['editions'])
     return data
 
 
-def save_sync_state(state, path=None):
-    path = path or SYNC_STATE_FILE
-    temporary = path + '.tmp'
+# Per-book edition choices ("editions" section of the sync state file).
+#
+# state['editions'][book_sync_key(title, author)] = {
+#     'media_id': '534859',          # OverDrive media id of the chosen audiobook
+#     'chosen_at': '2026-12-13T20:10:00Z',
+#     'note': 'optional free text',
+# }
+# The section sits beside the completed/holds/skipped/errors buckets, so a
+# choice survives a book moving between buckets. It is written by
+# set_book_edition (the --set-edition command), never by the sync loop.
+EDITIONS_LOADED = '_editions_loaded'  # in-memory only: keys that were on disk at load time
+
+
+@contextlib.contextmanager
+def _state_lock(path):
+    """Serialise read-modify-write of the state file between processes."""
+    handle = open(path + '.lock', 'w')
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_UN)
+        finally:
+            handle.close()
+
+
+def _read_disk_editions(path):
+    """The editions section currently on disk; {} when missing or unreadable."""
+    try:
+        with open(path, 'r') as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return {}
+    editions = data.get('editions') if isinstance(data, dict) else None
+    return dict(editions) if isinstance(editions, dict) else {}
+
+
+def _atomic_write_state(state, path):
+    temporary = f'{path}.{os.getpid()}.tmp'
+    payload = {k: v for k, v in state.items() if k != EDITIONS_LOADED}
     with open(temporary, 'w') as handle:
-        json.dump(state, handle, indent=2)
+        json.dump(payload, handle, indent=2)
         handle.write('\n')
     os.replace(temporary, path)
+
+
+def save_sync_state(state, path=None):
+    """Write the whole state file atomically.
+
+    The running pass holds state in memory and saves after every book, while
+    set_book_edition / clear_book_edition may change the file from another
+    process. So the editions section is merged, not overwritten: an entry on
+    disk that memory lacks is kept (it was added elsewhere), and an entry that
+    memory loaded from disk but disk no longer has is dropped (it was cleared
+    elsewhere). Entries set in memory since the load are written.
+    """
+    path = path or SYNC_STATE_FILE
+    with _state_lock(path):
+        disk = _read_disk_editions(path)
+        memory = state.get('editions')
+        memory = memory if isinstance(memory, dict) else {}
+        loaded = state.get(EDITIONS_LOADED) or set()
+        merged = dict(disk)
+        for key, value in memory.items():
+            if key in disk or key not in loaded:
+                merged[key] = value
+        # Mutate in place: libby_download holds a reference to this dict.
+        memory.clear()
+        memory.update(merged)
+        state['editions'] = memory
+        state[EDITIONS_LOADED] = set(merged)
+        _atomic_write_state(state, path)
+
+
+def refresh_editions(state, path=None):
+    """Re-read the editions section from disk into the in-memory state."""
+    path = path or SYNC_STATE_FILE
+    disk = _read_disk_editions(path)
+    memory = state.setdefault('editions', {})
+    memory.clear()
+    memory.update(disk)
+    state[EDITIONS_LOADED] = set(disk)
+    return memory
+
+
+def set_book_edition(title, author, media_id, note='', state_path=None, now=None):
+    """Record the OverDrive media id chosen for one book. Returns its key."""
+    media_id = str(media_id or '').strip()
+    if not media_id.isdigit():
+        raise ValueError(f'media id must be the numeric OverDrive id, got {media_id!r}')
+    if not (title or '').strip():
+        raise ValueError('a title is required')
+    path = state_path or SYNC_STATE_FILE
+    key = book_sync_key(title, author)
+    entry = {'media_id': media_id, 'chosen_at': now or _utc_now()}
+    if note:
+        entry['note'] = note
+    with _state_lock(path):
+        state = load_sync_state(path)
+        state['editions'][key] = entry
+        _atomic_write_state(state, path)
+    return key
+
+
+def clear_book_edition(title, author, state_path=None):
+    """Remove a book's recorded edition. Returns True when one was removed."""
+    path = state_path or SYNC_STATE_FILE
+    key = book_sync_key(title, author)
+    with _state_lock(path):
+        state = load_sync_state(path)
+        removed = state['editions'].pop(key, None) is not None
+        if removed:
+            _atomic_write_state(state, path)
+    return removed
 
 
 def decide_sync_action(title, author, loans, holds, state, recheck_days=DEFAULT_RECHECK_DAYS, now=None):
@@ -796,6 +909,7 @@ def sync_goodreads_to_libby(page, state_path=None, recheck_days=DEFAULT_RECHECK_
         print(f"--limit {limit}: processing the first {limit} title(s) only.")
         books = books[:limit]
     state = load_sync_state(state_path)
+    ld.set_book_editions(state['editions'])
     summary = {
         'skip_done': 0,
         'waiting': 0,
@@ -819,6 +933,7 @@ def sync_goodreads_to_libby(page, state_path=None, recheck_days=DEFAULT_RECHECK_
             before = dict(summary)
             error = None
             try:
+                refresh_editions(state, state_path)  # pick up a --set-edition made mid-pass
                 _sync_one_book(
                     page, title, author, state, state_path, summary, recheck_days=recheck_days,
                 )
