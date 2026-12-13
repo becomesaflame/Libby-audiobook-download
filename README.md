@@ -161,7 +161,7 @@ kill "$(cat libby-start.pid)"
 
 The next hourly `scripts/libby-start.sh --ensure` starts a new loop. To start one immediately, run `--ensure` after that pid file is gone.
 
-`libby_config.json`, `libby_sync_state.json`, and `scripts/libby-sync.env` are gitignored, so a pull leaves them in place.
+`libby_config.json`, `libby_sync_state.json`, `scripts/libby-sync.env`, and `locks/` are gitignored, so a pull leaves them in place.
 
 ## How sync behaves
 
@@ -190,6 +190,8 @@ Search opens `https://libbyapp.com/search/<library-key>/search/query-<text>/form
 
 `--sync` is automatic. When several audiobook editions match one title and author, a recorded edition or `LIBBY_EDITION_OVERRIDES` still pins one edition. Otherwise the edition policy applies: borrow the first edition that is available now, or else place a hold on every edition that fits in the hold reserve, and cancel the other holds once one is granted. The loan reserve still defers a borrow that would use the free loan slot. Each of these decisions is a log line starting with `[edition]`, with the title and the OverDrive id.
 
+`python libby_download.py` with no flags is the original shelf menu. It lists the audiobooks on your loans and downloads the one you pick.
+
 Manual mode is for an edition you borrowed yourself. It never borrows or places a hold. It checks that your pick is already on loan, then downloads it, verifies it, and returns it.
 
 ```bash
@@ -198,7 +200,9 @@ python libby_download.py --manual "Title" --author "Author" --pick N
 python libby_download.py --manual "Title" --author "Author" --media-id ID
 ```
 
-It uses its own display (`--display`, default `:67`) and writes `libby_manual.log`, so it can run beside the sync loop.
+The menu and `--manual` use your real screen when one is reachable, and a private screen otherwise. `--display`, `--private-display`, and `--headless` force that choice. The menu appends to `libby_interactive.log`. `--manual` appends to `libby_manual.log`.
+
+Both are safe to run while the sync loop is running. A per-book claim under `locks/` makes the loop skip a book that a hands-on mode is handling.
 
 ### Choosing an edition
 
