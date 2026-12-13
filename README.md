@@ -132,6 +132,7 @@ Exit codes for that command: `0` the profile count was met, `2` config missing o
 | `not_owned` | This library does not offer that audiobook. |
 | `borrowed` | The copy was available now, so the script borrowed it immediately. There is no prompt and no opt-in flag. |
 | `not_found` / `ambiguous` | No single audiobook match. No hold is placed. |
+| several editions | Handled by the edition policy (see *Automatic mode*): borrow the first available edition, or hold every edition. |
 
 There is no separate command for this yet; the sync flow calls it. The search box, audiobook filter, and Place Hold / Borrow controls are marked `LIVE TEST` in `libby_download.py`. They follow the same tile and `button.circ-confirm-button` patterns as shelf borrows, and still need a pass against a signed-in Libby session.
 
@@ -193,9 +194,29 @@ ExecStart=/path/to/python libby_download.py --sync
 
 Search, hold, borrow-from-the-title-page, and return selectors are still marked `LIVE TEST`. The decision logic, part-file check, and state file are covered by unit tests.
 
+## Automatic mode (sync) and the edition policy
+
+`python libby_download.py --sync` is the automatic mode: it reads the Goodreads shelf, borrows or holds each title, downloads, verifies, and returns. When a search finds **several audiobook editions** of one book (same title and author, for example two narrators), it follows this policy instead of skipping the title:
+
+0. **A pin wins.** If the book has a recorded edition (see *Choosing an edition*) or a `LIBBY_EDITION_OVERRIDES` entry, only that edition is used and the steps below are skipped.
+1. **Available now → borrow the first available edition** right away. The loan reserve still applies: if borrowing would use the loan slot kept free (`LIBBY_RESERVE_LOANS`, default 1) or the card is at its loan cap, the book is deferred to a later pass as for any other title.
+2. **None available → hold every edition** that accepts a hold. Before each hold the hold reserve is checked (`LIBBY_RESERVE_HOLDS`, default 1 slot kept free, against the shelf count and again on Libby's hold sheet). Editions that do not fit are deferred and placed on later passes. Which editions have holds is tracked per book in the state file under `edition_holds`.
+3. **First hold in wins.** When one edition's hold becomes ready (or an edition is already on your loans), it is borrowed, downloaded, verified, and returned as usual; that edition is recorded as the book's chosen edition in `editions`; and the holds on all the other editions are cancelled. A cancel that fails is retried on the next pass.
+4. **Audit log.** Every edition decision is one line starting with `[edition]`: the editions found, the choice, each hold placed, each hold granted, each hold cancelled, and returned extra loans, always with the title and OverDrive id. `grep '\[edition\]' logs/*.log` gives the history.
+5. **Lost holds are re-placed.** If a tracked edition hold disappears from the shelf (cancelled or expired) before the book is borrowed, it is placed again on the next pass, still within the hold reserve. This stops once the chosen edition has been downloaded.
+
+Shelf cases, when several shelf tiles match one Goodreads title:
+
+* **Several loans:** the pinned edition (or else the first loan) is downloaded; once it verifies, the extra loans are returned.
+* **Several holds:** treated as the multi-hold group above (steps 3 and 5).
+
+Without an author to check, several matches are still treated as ambiguous and skipped, because they may be different books with the same title.
+
+The cancel-hold controls (`cancel_audiobook_hold`) are marked `LIVE TEST` in `libby_download.py`, like the return controls: they follow Libby's hold tile, Manage Hold menu, and Cancel Hold confirm patterns and are covered by unit tests with fakes.
+
 ## Choosing an edition
 
-Libby's search tiles do not show narrator, publisher, or abridgement, so when more than one audiobook edition matches a Goodreads title the sync does not guess. It logs the title as ambiguous and tries it again on the next pass. You choose the edition by giving the **OverDrive media id** (the number in the title's Libby/OverDrive URL).
+When more than one audiobook edition matches a Goodreads title, automatic mode applies the edition policy above and records the edition it ended up with. To pin an edition yourself, give its **OverDrive media id** (the number in the title's Libby/OverDrive URL, or from `--manual ... --list-only`). A pinned edition skips the policy.
 
 **Per-book record (primary).** The pick is stored in that book's own record in the sync state file (`libby_sync_state.json`), in a top-level `editions` section next to `completed`, `holds`, `skipped`, and `errors`. Because it sits beside the buckets, it survives the book moving between them.
 
@@ -225,6 +246,37 @@ These only edit the state file; they do not sign in to Libby. It is safe to run 
 ```
 
 **Precedence:** the book's own record, then `LIBBY_EDITION_OVERRIDES`, then normal matching. The log says which one was used, for example `Edition override (book record): using OverDrive id 534859.` or `(config)`. If the chosen id is not among the search results, normal matching runs instead.
+
+## Manual mode
+
+Manual mode is how you override the automatic pick: borrow the edition you want in Libby yourself, then let the script download it.
+
+```bash
+# List the matching editions only (nothing is borrowed, downloaded, returned, or recorded)
+python libby_download.py --manual "The Unwanteds" --author "Lisa McMann" --list-only
+
+# Download edition 1 from that list (prompts for a number when --pick/--media-id is left out)
+python libby_download.py --manual "The Unwanteds" --author "Lisa McMann" --pick 1
+python libby_download.py --manual "The Unwanteds" --author "Lisa McMann" --media-id 534859 --audiobooks-root /path/to/audiobooks
+```
+
+Example listing:
+
+```text
+1. The Unwanteds — Lisa McMann — audiobook — narrated by Simon Jones — Simon & Schuster Audio — Unabridged — OverDrive 534859
+2. The Unwanteds — Lisa McMann — audiobook — narrated by James Langton — Recorded Books, Inc. — Unabridged — OverDrive 2038255
+```
+
+What it does:
+
+1. Signs in, searches Libby, and lists the matching audiobook editions with title, author, format, and (from OverDrive's catalog) narrator, publisher, and edition.
+2. Takes your pick: `--pick N`, `--media-id ID`, or a prompt.
+3. Checks that the chosen edition is on your **loans** shelf, by OverDrive id where the tiles show it. If it is not, it stops with a message. **Manual mode never borrows or places holds.**
+4. Downloads part by part with the normal engine, verifies the parts, returns the loan, records the book as completed in `libby_sync_state.json`, and stores the pick in the book's `editions` record. The file is written under the same lock as the sync loop, and the loop's own saves keep these records.
+
+Use the Goodreads title and author so the record lands on the same key the sync uses. Exit codes: 0 done or listed, 1 download/verify/return problem (the loan is left as is), 2 bad input or config, 3 the edition is not on loan, 4 browser or sign-in failure.
+
+It is safe to run while the sync loop is running: manual mode starts its own Chrome with a fresh browser context, on its own private Xvfb display (`--display`, default `:67`; the loop uses `:66`) or `--headless`, and writes its own log, `libby_manual.log`, instead of `libby_run.log`. The card number and PIN are masked in its output and log.
 
 ## Audiobooks root
 

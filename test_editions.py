@@ -101,9 +101,10 @@ class TestPrecedence(EditionTestCase):
         chosen, _status = self._search({'LIBBY_EDITION_OVERRIDES': {KEY: '534859'}})
         self.assertEqual(chosen['title_id'], '2038255')
 
-    def test_stays_ambiguous_with_no_override(self):
-        _chosen, status = self._search({})
-        self.assertEqual(status, ld.HOLD_AMBIGUOUS)
+    def test_no_pin_hands_every_edition_to_the_edition_policy(self):
+        editions, status = self._search({})
+        self.assertEqual(status, ld.HOLD_MULTIPLE)
+        self.assertEqual(sorted(e['title_id'] for e in editions), ['2038255', '534859'])
 
 
 class TestStateFile(EditionTestCase):

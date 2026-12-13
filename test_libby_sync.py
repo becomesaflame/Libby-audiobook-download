@@ -123,13 +123,13 @@ class TestDecide(unittest.TestCase):
         action, _key, _payload = decide_sync_action('Dune', 'Frank Herbert', [], [], state)
         self.assertEqual(action, 'place_hold')
 
-    def test_two_loans_are_ambiguous(self):
+    def test_two_loans_download_one_edition(self):
         loans = [
             {'title': 'Dune', 'author': 'Frank Herbert'},
             {'title': 'Dune', 'author': 'Frank Herbert'},
         ]
         action, _key, _payload = decide_sync_action('Dune', 'Frank Herbert', loans, [], self._state())
-        self.assertEqual(action, 'ambiguous_shelf')
+        self.assertEqual(action, 'download_multi')
 
 
 class TestStateFile(unittest.TestCase):

@@ -2600,8 +2600,15 @@ def _search_and_open_audiobook(page, title, author):
             if override:
                 print(f"  Edition override ({source}) {override} is not among these results. Matching normally.")
             chosen, status = pick_audiobook_search_result(entries, title, author)
+        if status == HOLD_AMBIGUOUS and author:
+            editions = matching_audiobook_editions(entries, title, author)
+            print(f"  {len(editions)} audiobook editions matched '{query}'. Applying the edition policy.")
+            return [
+                dict(e, _tile=scope.locator('.title-tile').nth(e['index']), _query=query)
+                for e in editions
+            ], HOLD_MULTIPLE
         if status == HOLD_AMBIGUOUS:
-            print(f"  More than one audiobook matched '{query}'. Not guessing.")
+            print(f"  More than one audiobook matched '{query}' and there is no author to check. Not guessing.")
             return None, HOLD_AMBIGUOUS
         if status != 'match':
             print(f"  No audiobook match for '{query}' ({status}).")
@@ -2655,6 +2662,10 @@ def place_audiobook_hold(page, title, author='', allow_borrow=True, hold_guard=N
         if kind in ('available', 'hold'):
             print(f"  OverDrive catalog: audiobook is {kind}. Libby will borrow or place the hold.")
     chosen, status = _search_and_open_audiobook(page, title, author)
+    if status == HOLD_MULTIPLE:
+        return _handle_multiple_editions(
+            page, title, author, chosen, allow_borrow=allow_borrow, hold_guard=hold_guard,
+        )
     if status == HOLD_NOT_FOUND:
         # The search settled (results or Libby's own "No results") and no
         # audiobook tile matched. That is a confirmed "not carried", so the
@@ -2719,6 +2730,15 @@ def place_audiobook_hold(page, title, author='', allow_borrow=True, hold_guard=N
         save_snapshot(page, "hold_action_unknown")
         return hold_result(HOLD_UNKNOWN, matched_title, matched_author, body[:240])
 
+    return _place_hold_on_tile(page, click_scope, tile, matched_title, matched_author, hold_guard)
+
+
+def _place_hold_on_tile(page, click_scope, tile, matched_title, matched_author, hold_guard=None):
+    """Click Place Hold in click_scope (a result tile or the title page) and confirm it.
+
+    Checks hold_guard first and again on the hold sheet. Returns a hold_result
+    with placed, deferred_hold_reserved, or failed.
+    """
     if hold_guard is not None and not hold_guard():
         print(f"  Not placing a hold on '{matched_title}': it would use the reserved hold slot.")
         return hold_result(HOLD_DEFERRED_HOLDS, matched_title, matched_author, 'hold slot reserved')
@@ -2774,26 +2794,34 @@ LIBBY_LOAN_MENU_SELECTORS = (
 
 
 def _loan_entries(page):
+    """Audiobook loans on the shelf as {title, author, index, title_id}."""
     titles, authors = collect_shelf_audiobook_loans(page)
-    return [
-        {'title': title, 'author': author, 'index': index}
-        for index, (title, author) in enumerate(zip(titles, authors))
-    ]
+    tiles = audiobook_loan_tiles(page)
+    entries = []
+    for index, (title, author) in enumerate(zip(titles, authors)):
+        title_id = ''
+        try:
+            title_id = extract_title_id_from_tile(tiles.nth(index)) or ''
+        except Exception:
+            pass
+        entries.append({'title': title, 'author': author, 'index': index, 'title_id': title_id})
+    return entries
 
 
-def return_audiobook_loan(page, title, author=''):
+def return_audiobook_loan(page, title, author='', media_id=None):
     """Return one checked-out audiobook from the shelf.
 
     Shelf, then the matching loan, then Return and the circ confirm button.
     Returns True when Libby says the title was returned or the loan tile is
-    gone. More than one match is left untouched.
+    gone. More than one match is left untouched. With media_id only that
+    OverDrive edition's loan is returned (used when several editions are on loan).
 
     LIVE TEST: Return link and the loan overflow menu. See LIBBY_RETURN_SELECTORS.
     """
     print(f"Returning audiobook loan '{title}'" + (f" by {author}" if author else "") + "...")
     if not navigate_to_shelf(page):
         return False
-    matches = matching_entries(_loan_entries(page), title, author)
+    matches = _matching_shelf_rows(_loan_entries(page), title, author, media_id)
     if not matches:
         print(f"  No borrowed audiobook matching '{title}' to return.")
         return False
@@ -2857,12 +2885,137 @@ def return_audiobook_loan(page, title, author=''):
     if not navigate_to_shelf(page):
         print(f"  Could not re-open the shelf to confirm '{matched_title}' was returned.")
         return False
-    still = matching_entries(_loan_entries(page), matched_title, matched_author)
+    still = _matching_shelf_rows(_loan_entries(page), matched_title, matched_author, media_id)
     if still:
         print(f"  '{matched_title}' is still on the loans shelf.")
         save_snapshot(page, "return_still_loaned")
         return False
     print(f"Returned '{matched_title}' (loan tile is gone).")
+    return True
+
+
+# LIVE TEST: cancelling a hold from its shelf tile. Libby's hold tile shows
+# "Manage Hold" or an overflow menu; the hold's title page shows "Cancel Hold".
+# These selectors mirror the Return flow and have not been run against a
+# signed-in session.
+LIBBY_CANCEL_HOLD_SELECTORS = (
+    'a[href*="/cancel-hold"]',  # LIVE TEST
+    'a[href*="cancelhold"]',  # LIVE TEST
+    'button:has-text("Cancel Hold")',  # LIVE TEST
+    'a:has-text("Cancel Hold")',  # LIVE TEST
+    'button:has-text("Cancel hold")',  # LIVE TEST
+    'button:has-text("Remove Hold")',  # LIVE TEST
+    'a:has-text("Remove Hold")',  # LIVE TEST
+)
+LIBBY_HOLD_MENU_SELECTORS = (
+    'button:has-text("Manage Hold")',  # LIVE TEST
+    'a:has-text("Manage Hold")',  # LIVE TEST
+) + LIBBY_LOAN_MENU_SELECTORS
+LIBBY_CANCEL_HOLD_CONFIRM_SELECTORS = (
+    'button.circ-confirm-button',  # LIVE TEST — same confirm button as borrow/return
+    'button:has-text("Cancel Hold")',  # LIVE TEST — dialog button repeats the action
+    'button:has-text("Yes")',  # LIVE TEST
+)
+
+
+def _hold_entries(page):
+    """Audiobook hold tiles on the shelf as {title, author, index, title_id}."""
+    titles, authors = collect_shelf_audiobook_holds(page)
+    tiles = audiobook_hold_tiles(page)
+    entries = []
+    for index, (title, author) in enumerate(zip(titles, authors)):
+        title_id = ''
+        try:
+            title_id = extract_title_id_from_tile(tiles.nth(index)) or ''
+        except Exception:
+            pass
+        entries.append({'title': title, 'author': author, 'index': index, 'title_id': title_id})
+    return entries
+
+
+def _matching_shelf_rows(rows, title, author='', media_id=None):
+    """Rows for one book; with media_id only that OverDrive edition."""
+    if media_id:
+        by_id = [row for row in rows if str(row.get('title_id') or '') == str(media_id)]
+        if by_id:
+            return by_id
+        if any(row.get('title_id') for row in rows):
+            return []  # ids are readable and none is this edition
+    return matching_entries(rows, title, author)
+
+
+def cancel_audiobook_hold(page, title, author='', media_id=None):
+    """Cancel one audiobook hold from the shelf.
+
+    Shelf, then the matching hold tile (by OverDrive id when given), then
+    Cancel Hold and its confirm button. Returns True when the hold is gone
+    afterwards (or was already gone), False when it is still there or the
+    control was not found. Without media_id, more than one matching hold
+    is left untouched.
+
+    LIVE TEST: see LIBBY_CANCEL_HOLD_SELECTORS / LIBBY_HOLD_MENU_SELECTORS.
+    """
+    label = f"'{title}'" + (f" (OverDrive {media_id})" if media_id else '')
+    print(f"Cancelling audiobook hold {label}...")
+    if not navigate_to_shelf(page):
+        return False
+    matches = _matching_shelf_rows(_hold_entries(page), title, author, media_id)
+    if not matches:
+        print(f"  No hold matching {label} on the shelf. Nothing to cancel.")
+        return True
+    if len(matches) > 1:
+        print(f"  {len(matches)} holds match {label}. Not cancelling one at random.")
+        return False
+
+    tile = audiobook_hold_tiles(page).nth(matches[0]['index'])
+    clicked = _click_first_visible_selector(tile, LIBBY_CANCEL_HOLD_SELECTORS)
+    if not clicked and _click_first_visible_selector(tile, LIBBY_HOLD_MENU_SELECTORS):
+        time.sleep(1)
+        clicked = _click_first_visible_selector(page, LIBBY_CANCEL_HOLD_SELECTORS)
+    if not clicked:
+        print(f"  Opening {label} to find Cancel Hold...")
+        try:
+            link = tile.locator('a.title-tile-action')
+            if link.count():
+                link.first.click(timeout=PLAYWRIGHT_TIMEOUT_MS)
+            else:
+                tile.click(timeout=PLAYWRIGHT_TIMEOUT_MS)
+        except Exception as e:
+            print(f"  Could not open the hold tile: {e}")
+            save_snapshot(page, "cancel_hold_open_failed")
+            return False
+        try:
+            page.wait_for_load_state('networkidle', timeout=PLAYWRIGHT_TIMEOUT_MS)
+        except PlaywrightTimeoutError:
+            pass
+        time.sleep(2)
+        clicked = _click_first_visible_selector(page, LIBBY_CANCEL_HOLD_SELECTORS)
+    if not clicked:
+        print(f"  LIVE TEST: no Cancel Hold control for {label}.")
+        save_snapshot(page, "cancel_hold_control_missing")
+        return False
+
+    time.sleep(1)
+    deadline = time.time() + min(10, PLAYWRIGHT_TIMEOUT_MS / 1000.0)
+    while time.time() < deadline:
+        if _click_first_visible_selector(page, LIBBY_CANCEL_HOLD_CONFIRM_SELECTORS):
+            break
+        time.sleep(0.5)
+    try:
+        page.wait_for_load_state('networkidle', timeout=PLAYWRIGHT_TIMEOUT_MS)
+    except PlaywrightTimeoutError:
+        pass
+    time.sleep(2)
+    save_snapshot(page, "after_cancel_hold")
+
+    if not navigate_to_shelf(page):
+        print(f"  Could not re-open the shelf to confirm {label} was cancelled.")
+        return False
+    if _matching_shelf_rows(_hold_entries(page), title, author, media_id):
+        print(f"  {label} is still on the holds shelf.")
+        save_snapshot(page, "cancel_hold_still_there")
+        return False
+    print(f"Cancelled hold {label}.")
     return True
 
 
@@ -2978,6 +3131,7 @@ HOLD_UNKNOWN = 'unknown'
 HOLD_CAN_PLACE = 'can_place'
 HOLD_DEFERRED = 'deferred_loan_cap'
 HOLD_DEFERRED_HOLDS = 'deferred_hold_reserved'
+HOLD_MULTIPLE = 'multiple_editions'  # several editions match; see _handle_multiple_editions
 
 
 def hold_result(status, title='', author='', detail=''):
@@ -3121,6 +3275,199 @@ def edition_override_for(title, author='', cfg=None):
     See resolve_edition_override for the precedence (book record, then config).
     """
     return resolve_edition_override(title, author, cfg)[0]
+
+
+EDITION_LOG_PREFIX = '[edition]'
+
+
+def edition_log(message):
+    """One auditable line about an edition choice, hold, grant, or cancellation."""
+    print(f"{EDITION_LOG_PREFIX} {message}")
+
+
+def matching_audiobook_editions(results, title, author=''):
+    """Every audiobook row that matches the title and author equally well.
+
+    Same rules as pick_audiobook_search_result (exact title first, then the
+    looser contains match), but returns all of them instead of refusing.
+    Rows with the same OverDrive id are listed once.
+    """
+    audiobooks = [row for row in results if (row.get('format') or '') == 'audiobook']
+
+    def _author_ok(row):
+        if not author:
+            return True
+        return author_matches(author, row.get('author', ''))
+
+    rows = [
+        row for row in audiobooks
+        if titles_equivalent(title, row.get('title', '')) and _author_ok(row)
+    ]
+    if not rows:
+        rows = [
+            row for row in audiobooks
+            if title_matches(title, row.get('title', '')) and _author_ok(row)
+        ]
+    seen = set()
+    unique = []
+    for row in rows:
+        media_id = str(row.get('title_id') or '')
+        if media_id and media_id in seen:
+            continue
+        if media_id:
+            seen.add(media_id)
+        unique.append(row)
+    return unique
+
+
+def _tile_action(page, tile):
+    if tile is not None:
+        labels, body = wait_for_tile_actions(tile)
+    else:
+        labels, body = collect_title_action_labels(page)
+    return classify_libby_title_actions(labels, body), labels, body
+
+
+def _fresh_edition_tile(page, query, media_id):
+    """Run the search again and return the result tile for one OverDrive id, or None.
+
+    Placing a hold can leave the results page, so later editions are found
+    again by id instead of reusing a stale tile.
+    """
+    if not query or not media_id:
+        return None
+    readiness, filtered = _run_one_search(page, query)
+    if readiness != 'results':
+        return None
+    scope = _search_result_scope(page)
+    if scope is None:
+        return None
+    for entry in collect_libby_search_entries(page, audiobook_filter_applied=filtered):
+        if str(entry.get('title_id') or '') == str(media_id):
+            return scope.locator('.title-tile').nth(entry['index'])
+    return None
+
+
+def _handle_multiple_editions(page, title, author, editions, allow_borrow=True, hold_guard=None):
+    """Automatic edition policy when several audiobook editions match.
+
+    1. If any edition is available now, borrow the first one (unless the loan
+       reserve or loan cap says no, which defers it as for a single edition).
+    2. Otherwise place a hold on every edition that accepts one, checking the
+       hold reserve (hold_guard) before each. Editions that do not fit are
+       reported as deferred so a later pass can place them.
+    An edition that is already borrowed is returned as already_borrowed.
+
+    The result is a hold_result plus media_ids (all / held / placed /
+    deferred / unholdable / failed) and, for a borrow, media_id.
+    """
+    ids = [str(e.get('title_id') or '') for e in editions]
+    classified = []
+    for entry in editions:
+        action, _labels, _body = _tile_action(page, entry.get('_tile'))
+        classified.append((entry, action))
+    edition_log(
+        f"'{title}': {len(editions)} matching audiobook editions: "
+        + ', '.join(f"OverDrive {str(e.get('title_id') or '?')} ({a})" for e, a in classified)
+    )
+    summary = {'all': ids, 'held': [], 'placed': [], 'deferred': [], 'unholdable': [], 'failed': []}
+
+    def _result(status, entry=None, detail=''):
+        result = hold_result(
+            status,
+            (entry or {}).get('title') or title,
+            (entry or {}).get('author') or author,
+            detail,
+        )
+        result['media_ids'] = summary
+        if entry is not None:
+            result['media_id'] = str(entry.get('title_id') or '')
+        return result
+
+    for entry, action in classified:
+        if action == HOLD_ALREADY_BORROWED:
+            edition_log(f"'{title}': OverDrive {entry.get('title_id')} is already borrowed; using it.")
+            return _result(HOLD_ALREADY_BORROWED, entry, 'An edition is already borrowed.')
+
+    available = [entry for entry, action in classified if action == HOLD_AVAILABLE_NOW]
+    if available:
+        entry = available[0]
+        media_id = str(entry.get('title_id') or '')
+        if not allow_borrow:
+            edition_log(
+                f"'{title}': OverDrive {media_id} is available now, but the loan slot is reserved; "
+                "deferring the borrow."
+            )
+            return _result(HOLD_DEFERRED, entry, 'Available now; loan limit reached, borrow deferred.')
+        edition_log(f"choice: '{title}' -> OverDrive {media_id}, the first edition available now. Borrowing.")
+        borrowed = borrow_audiobook_from_title_page(
+            page, entry.get('title') or title, scope=entry.get('_tile'),
+        )
+        if borrowed == CIRC_LOAN_CAP:
+            edition_log(f"'{title}': loan limit reached on the borrow sheet; OverDrive {media_id} deferred.")
+            return _result(HOLD_DEFERRED, entry, 'Available now; loan limit reached, borrow deferred.')
+        if borrowed:
+            return _result(HOLD_BORROWED, entry, 'Available now — borrowed the first available edition.')
+        return _result(HOLD_AVAILABLE_NOW, entry, 'Available now, but Borrow did not complete.')
+
+    first_action_done = False
+    query = (editions[0] if editions else {}).get('_query') or ''
+    for entry, action in classified:
+        media_id = str(entry.get('title_id') or '')
+        matched_title = entry.get('title') or title
+        matched_author = entry.get('author') or author
+        tile = entry.get('_tile')
+        if action == HOLD_ALREADY_ON_HOLD:
+            summary['held'].append(media_id)
+            continue
+        if action != HOLD_CAN_PLACE:
+            edition_log(f"'{title}': OverDrive {media_id} does not take a hold right now ({action}); skipping it.")
+            summary['unholdable'].append(media_id)
+            continue
+        if hold_guard is not None and not hold_guard():
+            edition_log(f"'{title}': hold on OverDrive {media_id} deferred; it would use the reserved hold slot.")
+            summary['deferred'].append(media_id)
+            continue
+        if first_action_done and media_id:
+            # The page may have moved on after the last hold; find this edition again.
+            fresh = _fresh_edition_tile(page, query, media_id)
+            if fresh is None:
+                edition_log(f"'{title}': OverDrive {media_id} was not found again in the results; retrying next pass.")
+                summary['failed'].append(media_id)
+                continue
+            tile = fresh
+            action, _labels, _body = _tile_action(page, tile)
+            if action == HOLD_ALREADY_ON_HOLD:
+                summary['held'].append(media_id)
+                continue
+            if action != HOLD_CAN_PLACE:
+                edition_log(f"'{title}': OverDrive {media_id} does not take a hold right now ({action}); skipping it.")
+                summary['unholdable'].append(media_id)
+                continue
+        first_action_done = True
+        result = _place_hold_on_tile(page, tile if tile is not None else page, tile,
+                                     matched_title, matched_author, hold_guard)
+        status = result.get('status')
+        if status == HOLD_PLACED:
+            edition_log(f"hold placed: '{title}' OverDrive {media_id}.")
+            summary['placed'].append(media_id)
+            summary['held'].append(media_id)
+        elif status == HOLD_DEFERRED_HOLDS:
+            edition_log(f"'{title}': hold on OverDrive {media_id} deferred; it would use the reserved hold slot.")
+            summary['deferred'].append(media_id)
+        else:
+            edition_log(f"'{title}': hold on OverDrive {media_id} did not complete ({status}); retrying next pass.")
+            summary['failed'].append(media_id)
+
+    if summary['held']:
+        detail = f"holds on {len(summary['held'])} of {len(ids)} editions"
+        status = HOLD_PLACED if summary['placed'] else HOLD_ALREADY_ON_HOLD
+        return _result(status, None, detail)
+    if summary['deferred']:
+        return _result(HOLD_DEFERRED_HOLDS, None, 'hold slot reserved')
+    if summary['failed']:
+        return _result(HOLD_FAILED, None, 'No edition hold could be placed.')
+    return _result(HOLD_UNKNOWN, None, 'No edition accepts a hold.')
 
 
 def pick_audiobook_search_result(results, title, author=''):
@@ -5167,6 +5514,351 @@ def _read_config_file_quiet():
     return data
 
 
+# --- Manual mode: the user borrowed the book in Libby and picks the edition ---
+MANUAL_LOG_FILE = 'libby_manual.log'
+MANUAL_DEFAULT_DISPLAY = ':67'  # the live loop uses :66
+
+
+def parse_edition_details(item):
+    """Narrators, publisher, and availability from one thunder media object."""
+    if not isinstance(item, dict):
+        return {}
+    narrators = []
+    for person in item.get('creators') or []:
+        if not isinstance(person, dict):
+            continue
+        if (person.get('role') or '').lower() in ('narrator', 'nar', 'reader', 'performer'):
+            name = normalize_text(person.get('name') or '')
+            if name and name not in narrators:
+                narrators.append(name)
+    publisher = item.get('publisher')
+    if isinstance(publisher, dict):
+        publisher = publisher.get('name') or ''
+    imprint = item.get('imprint')
+    if isinstance(imprint, dict):
+        imprint = imprint.get('name') or ''
+    details = {
+        'narrators': narrators,
+        'publisher': normalize_text(publisher or imprint or ''),
+        'edition': normalize_text(item.get('edition') or ''),
+        'title': normalize_text(item.get('title') or ''),
+        'author': normalize_text(item.get('firstCreatorName') or ''),
+    }
+    if 'isAvailable' in item:
+        details['available'] = bool(item.get('isAvailable'))
+    return details
+
+
+def fetch_edition_details(library_key, media_id, get=None):
+    """Thunder media details for one OverDrive id. {} when it cannot be read."""
+    key = (library_key or '').strip()
+    media_id = str(media_id or '').strip()
+    if not key or not media_id:
+        return {}
+    url = (
+        'https://thunder.api.overdrive.com/v2/libraries/'
+        + urllib.parse.quote(key, safe='') + '/media/' + urllib.parse.quote(media_id, safe='')
+    )
+    try:
+        status, payload = (get or _thunder_get)(url)
+    except Exception:
+        return {}
+    if status != 200 or not isinstance(payload, dict):
+        return {}
+    return parse_edition_details(payload)
+
+
+def format_edition_line(number, entry):
+    """'1. Title — Author — audiobook — narrated by X — Publisher — OverDrive 123'."""
+    parts = [entry.get('title') or '(untitled)', entry.get('author') or '(unknown author)',
+             entry.get('format') or 'unknown format']
+    narrators = entry.get('narrators') or []
+    if narrators:
+        parts.append('narrated by ' + ', '.join(narrators))
+    if entry.get('publisher'):
+        parts.append(entry['publisher'])
+    if entry.get('edition'):
+        parts.append(entry['edition'])
+    parts.append(f"OverDrive {entry.get('title_id') or '?'}")
+    return f"{number}. " + ' — '.join(parts)
+
+
+def list_audiobook_editions(page, title, author=''):
+    """Search Libby and return (editions, query): matching audiobook rows with details."""
+    queries = []
+    full = normalize_text(f"{title} {author}")
+    if full:
+        queries.append(full)
+    title_only = normalize_text(title)
+    if title_only and title_only not in queries:
+        queries.append(title_only)
+    for query in queries:
+        readiness, filtered = _run_one_search(page, query)
+        if readiness != 'results':
+            print(f"  Search for '{query}': {readiness}.")
+            continue
+        entries = collect_libby_search_entries(page, audiobook_filter_applied=filtered)
+        editions = matching_audiobook_editions(entries, title, author)
+        if not editions:
+            continue
+        key = current_library_key()
+        enriched = []
+        for entry in editions:
+            row = {k: v for k, v in entry.items() if not k.startswith('_')}
+            details = fetch_edition_details(key, row.get('title_id'))
+            for field in ('narrators', 'publisher', 'edition', 'available'):
+                if field in details and details[field] not in ('', [], None):
+                    row[field] = details[field]
+            enriched.append(row)
+        return enriched, query
+    return [], None
+
+
+def choose_edition(editions, pick=None, media_id=None, input_fn=input):
+    """The chosen edition row. Raises ValueError with a message for the user."""
+    if not editions:
+        raise ValueError('No matching audiobook editions to choose from.')
+    if media_id:
+        for row in editions:
+            if str(row.get('title_id') or '') == str(media_id).strip():
+                return row
+        raise ValueError(f'OverDrive {media_id} is not one of the listed editions.')
+    if pick is None:
+        if len(editions) == 1:
+            return editions[0]
+        try:
+            answer = input_fn(f"Edition number to download (1-{len(editions)}): ")
+        except EOFError:
+            raise ValueError('No edition chosen (no interactive input). Pass --pick N or --media-id ID.')
+        pick = answer
+    try:
+        number = int(str(pick).strip())
+    except (TypeError, ValueError):
+        raise ValueError(f'{pick!r} is not an edition number.')
+    if not 1 <= number <= len(editions):
+        raise ValueError(f'Edition {number} is out of range (1-{len(editions)}).')
+    return editions[number - 1]
+
+
+def find_loan_for_edition(loans, media_id, title, author=''):
+    """The loans-shelf row for this edition, or None.
+
+    Matches by OverDrive id when the shelf tiles carry ids. Only when no loan
+    tile shows an id does it fall back to a single title/author match.
+    """
+    media_id = str(media_id or '')
+    if media_id:
+        for row in loans:
+            if str(row.get('title_id') or '') == media_id:
+                return row
+        if any(row.get('title_id') for row in loans):
+            return None
+    hits = matching_entries(loans, title, author)
+    return hits[0] if len(hits) == 1 else None
+
+
+def manual_config_problems(cfg):
+    problems = []
+    for field in ('LIBRARY_CARD_NUMBER', 'LIBBY_PASSWORD', 'LIBRARY', 'DOWNLOAD_DIRECTORY'):
+        if not (cfg or {}).get(field):
+            problems.append(f'{field} is missing from {CONFIG_FILE}.')
+    for field in ('LIBRARY_SEARCH_RESULT_INDEX', 'LIBRARY_CARD_USAGE_OPTION_INDEX'):
+        if field not in (cfg or {}):
+            problems.append(f'{field} is missing. Run python libby_download.py once interactively first.')
+    return problems
+
+
+def start_private_display(display):
+    """Start Xvfb on display unless an X server already owns it. Returns the process or None."""
+    import subprocess
+    number = str(display or '').lstrip(':').split('.')[0]
+    if not number.isdigit():
+        raise ValueError(f'{display!r} is not an X display like :67')
+    if os.path.exists(f'/tmp/.X11-unix/X{number}'):
+        return None
+    proc = subprocess.Popen(
+        ['Xvfb', f':{number}', '-screen', '0', '1920x1200x24', '-nolisten', 'tcp'],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    for _ in range(40):
+        if os.path.exists(f'/tmp/.X11-unix/X{number}'):
+            break
+        time.sleep(0.25)
+    return proc
+
+
+class _SecretMaskStream:
+    """Stream wrapper that hides the card number and the PIN in everything written."""
+
+    def __init__(self, stream, card='', pin=''):
+        self._stream = stream
+        self._card = str(card or '')
+        self._pin = str(pin or '')
+
+    def _mask(self, text):
+        if self._card and len(self._card) >= 4:
+            text = text.replace(self._card, mask_card_number(self._card))
+        if self._pin:
+            text = re.sub(r'(?<![0-9A-Za-z])' + re.escape(self._pin) + r'(?![0-9A-Za-z])', '****', text)
+        return text
+
+    def write(self, data):
+        return self._stream.write(self._mask(data))
+
+    def flush(self):
+        self._stream.flush()
+
+    def __getattr__(self, name):
+        return getattr(self._stream, name)
+
+
+def masked_stream(stream):
+    """Wrap stream so the saved card number and PIN never reach it."""
+    saved = _read_config_file_quiet() or {}
+    return _SecretMaskStream(stream, saved.get('LIBRARY_CARD_NUMBER'), saved.get('LIBBY_PASSWORD'))
+
+
+def run_manual(title, author='', pick=None, media_id=None, list_only=False, audiobooks_root=None,
+               headless=False, display=None, state_path=None, input_fn=input, browser_factory=None):
+    """Manual mode. Returns an exit code.
+
+    0 done (or listed), 1 download/verify/return problem (loan left as is),
+    2 bad input or config, 3 the chosen edition is not on the loans shelf,
+    4 the browser or sign-in failed. Never borrows or places a hold.
+
+    browser_factory (tests) returns (page, close_fn) for a signed-in page.
+    """
+    global config
+    config = load_config(interactive=False, cli_audiobooks_root=audiobooks_root)
+    problems = manual_config_problems(config)
+    if problems:
+        print("Manual mode needs a saved config. Nothing was done.")
+        for problem in problems:
+            print(f"  - {problem}")
+        return 2
+    print(f"Manual mode for '{title}'" + (f" by {author}" if author else '')
+          + (" (list only)." if list_only else '.'))
+
+    xvfb = None
+    close_fn = lambda: None
+    if browser_factory is None:
+        if not headless:
+            display = display or MANUAL_DEFAULT_DISPLAY
+            try:
+                xvfb = start_private_display(display)
+            except (OSError, ValueError) as exc:
+                print(f"Could not start a private display {display}: {exc}. Use --headless instead.")
+                return 4
+            os.environ['DISPLAY'] = display
+            print(f"Browser display: {display} (own Xvfb)" if xvfb else f"Browser display: {display}")
+        else:
+            print("Browser: headless.")
+
+        def browser_factory():
+            manager = Stealth().use_sync(sync_playwright())
+            p = manager.__enter__()
+            browser = p.chromium.launch(
+                headless=bool(headless),
+                args=["--no-sandbox", "--disable-setuid-sandbox"],
+                channel="chrome",
+            )
+            new_page = browser.new_page()  # a fresh context: no profile shared with the sync loop
+            new_page.set_default_timeout(PLAYWRIGHT_TIMEOUT_MS)
+            new_page.set_default_navigation_timeout(PLAYWRIGHT_TIMEOUT_MS)
+            new_page.on("request", handle_request)
+            new_page.on("response", capture_spine_urls_from_response)
+
+            def _close():
+                try:
+                    browser.close()
+                finally:
+                    manager.__exit__(None, None, None)
+
+            if not sign_in_to_libby(new_page, sync=True):
+                _close()
+                raise LibbySignInError('Libby sign-in did not reach the shelf')
+            return new_page, _close
+
+    try:
+        try:
+            page, close_fn = browser_factory()
+        except Exception as exc:
+            print(f"Could not start a signed-in Libby session: {mask_secrets_in_text(str(exc))}")
+            return 4
+
+        editions, query = list_audiobook_editions(page, title, author)
+        if not editions:
+            print(f"No audiobook edition of '{title}' matched in this library's search.")
+            return 0 if list_only else 1
+        print(f"\nAudiobook editions matching '{title}' (search: {query}):")
+        for number, row in enumerate(editions, 1):
+            print('  ' + format_edition_line(number, row))
+        if list_only:
+            print("\n--list-only: nothing borrowed, downloaded, returned, or recorded.")
+            return 0
+
+        try:
+            chosen = choose_edition(editions, pick=pick, media_id=media_id, input_fn=input_fn)
+        except ValueError as exc:
+            print(exc)
+            return 2
+        chosen_id = str(chosen.get('title_id') or '')
+        print(f"Chosen edition: {format_edition_line(editions.index(chosen) + 1, chosen)}")
+
+        if not navigate_to_shelf(page):
+            print("Could not open the Libby shelf. Nothing was downloaded.")
+            return 4
+        loan = find_loan_for_edition(_loan_entries(page), chosen_id, title, author)
+        if loan is None:
+            print(
+                f"OverDrive {chosen_id} ('{chosen.get('title') or title}') is not on your loans shelf. "
+                "Borrow that edition in Libby first, then run this again. Nothing was borrowed."
+            )
+            return 3
+
+        from libby_sync import download_loan_for_sync, record_manual_download
+        download = download_loan_for_sync(
+            page, loan.get('title') or title, loan.get('author') or author, media_id=chosen_id or None,
+        )
+        if not download.get('ok'):
+            print(
+                f"Parts not verified ({download.get('detail')}). The loan stays checked out; "
+                "run manual mode again to fill the gaps."
+            )
+            return 1
+        returned = return_audiobook_loan(
+            page, download.get('title') or title, download.get('author') or author,
+            media_id=chosen_id or None,
+        )
+        key = record_manual_download(
+            title, author, download, chosen_id, returned, state_path=state_path,
+        )
+        edition_log(f"manual choice: '{title}' -> OverDrive {chosen_id}; recorded under {key!r}.")
+        print(
+            f"Verified {download.get('parts') or 0} part(s) in {download.get('path')}"
+            + (" and returned the loan." if returned else ". The return did not complete; return it in Libby.")
+        )
+        return 0 if returned else 1
+    finally:
+        try:
+            close_fn()
+        except Exception:
+            pass
+        if xvfb is not None:
+            xvfb.terminate()
+
+
+def cmd_manual(args):
+    if args.pick is not None and args.media_id:
+        print('Pass either --pick or --media-id, not both.')
+        return 2
+    return run_manual(
+        args.manual, author=args.author, pick=args.pick, media_id=args.media_id,
+        list_only=args.list_only, audiobooks_root=args.audiobooks_root,
+        headless=args.headless, display=args.display,
+    )
+
+
 def cmd_list_goodreads():
     """Print the configured public Goodreads shelf and return an exit code.
 
@@ -5289,14 +5981,38 @@ def main(argv=None):
     parser.add_argument(
         '--media-id',
         default=None,
-        help='OverDrive media id of the chosen audiobook edition, for --set-edition.',
+        help='OverDrive media id of the chosen audiobook edition, for --set-edition or --manual.',
     )
+    parser.add_argument(
+        '--manual',
+        metavar='TITLE',
+        default=None,
+        help=(
+            'Manual mode for a book you already borrowed in Libby: list the matching '
+            'audiobook editions, pick one (prompt, --pick N, or --media-id ID), check it is '
+            'on your loans shelf, download and verify it, return it, and record the pick. '
+            'Never borrows. Uses its own browser, display (:67) and log (libby_manual.log).'
+        ),
+    )
+    parser.add_argument('--pick', type=int, default=None,
+                        help='With --manual, the edition number from the list.')
+    parser.add_argument('--list-only', action='store_true',
+                        help='With --manual, only list the editions; touch nothing else.')
+    parser.add_argument('--headless', action='store_true',
+                        help='With --manual, run Chrome headless instead of on a private Xvfb display.')
+    parser.add_argument('--display', default=None,
+                        help='With --manual, the private X display to use (default :67; the sync loop uses :66).')
     parser.add_argument(
         '--edition-note',
         default='',
         help='Optional note stored with --set-edition (for example the narrator).',
     )
     args = parser.parse_args(argv)
+    if args.manual is not None:
+        if args.set_edition is not None or args.clear_edition is not None or args.sync or args.list_goodreads:
+            print('--manual cannot be combined with --sync, --list-goodreads, or the edition commands.')
+            return 2
+        return cmd_manual(args)
     if args.set_edition is not None or args.clear_edition is not None:
         return cmd_edition(args)
     if args.list_goodreads and args.sync:
@@ -5326,6 +6042,20 @@ if __name__ == "__main__" and any(
     ):
     # Edition bookkeeping only edits the state file. Leave the run log alone.
     sys.exit(main())
+elif __name__ == "__main__" and any(a.split('=')[0] == '--manual' for a in sys.argv[1:]):
+    # Manual mode keeps its own log so it never touches the sync loop's libby_run.log.
+    with open(MANUAL_LOG_FILE, 'a') as _log:
+        _log_file = masked_stream(_log)
+        sys.stdout = masked_stream(_Tee(sys.__stdout__, _log))
+        sys.stderr = masked_stream(_Tee(sys.__stderr__, _log))
+        code = 1
+        try:
+            code = main()
+        finally:
+            sys.stdout = sys.__stdout__
+            sys.stderr = sys.__stderr__
+            _log_file = None
+    sys.exit(code)
 elif __name__ == "__main__":
     with open(RUN_LOG_FILE, 'w') as _log:
         _log_file = _log

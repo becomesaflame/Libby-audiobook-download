@@ -53,6 +53,10 @@ from libby_download import (
     return_audiobook_loan,
     scrape_borrow_success_biblio,
     _loan_entries,
+    _matching_shelf_rows,
+    cancel_audiobook_hold,
+    edition_log,
+    extract_title_id_from_tile,
 )
 
 
@@ -171,7 +175,7 @@ def completed_download_still_present(record):
 
 
 def empty_sync_state():
-    return {'version': 1, 'completed': {}, 'holds': {}, 'skipped': {}, 'errors': {}, 'editions': {}}
+    return {'version': 1, 'completed': {}, 'holds': {}, 'skipped': {}, 'errors': {}, 'editions': {}, 'edition_holds': {}}
 
 
 def load_sync_state(path=None):
@@ -187,6 +191,8 @@ def load_sync_state(path=None):
             data[key] = {}
     if not isinstance(data.get('editions'), dict):
         data['editions'] = {}
+    if not isinstance(data.get('edition_holds'), dict):
+        data['edition_holds'] = {}
     data.setdefault('version', 1)
     data[EDITIONS_LOADED] = set(data['editions'])
     return data
@@ -219,15 +225,34 @@ def _state_lock(path):
             handle.close()
 
 
-def _read_disk_editions(path):
-    """The editions section currently on disk; {} when missing or unreadable."""
+def _read_disk_state(path):
+    """The state file as a dict; {} when missing or unreadable."""
     try:
         with open(path, 'r') as handle:
             data = json.load(handle)
     except (OSError, ValueError):
         return {}
-    editions = data.get('editions') if isinstance(data, dict) else None
+    return data if isinstance(data, dict) else {}
+
+
+def _read_disk_editions(path):
+    """The editions section currently on disk; {} when missing or unreadable."""
+    editions = _read_disk_state(path).get('editions')
     return dict(editions) if isinstance(editions, dict) else {}
+
+
+def _merge_completed(memory, disk):
+    """Keep completed records written by another process (manual mode).
+
+    A disk record memory lacks is kept; a disk record with a newer
+    updated_at than memory's replaces it. memory is changed in place.
+    """
+    for key, record in (disk or {}).items():
+        if not isinstance(record, dict):
+            continue
+        mine = memory.get(key)
+        if not isinstance(mine, dict) or str(record.get('updated_at') or '') > str(mine.get('updated_at') or ''):
+            memory[key] = record
 
 
 def _atomic_write_state(state, path):
@@ -248,10 +273,16 @@ def save_sync_state(state, path=None):
     disk that memory lacks is kept (it was added elsewhere), and an entry that
     memory loaded from disk but disk no longer has is dropped (it was cleared
     elsewhere). Entries set in memory since the load are written.
+
+    Completed records are merged too, so a book finished by manual mode while
+    a pass runs is not overwritten (see _merge_completed).
     """
     path = path or SYNC_STATE_FILE
     with _state_lock(path):
-        disk = _read_disk_editions(path)
+        disk_state = _read_disk_state(path)
+        disk = disk_state.get('editions') if isinstance(disk_state.get('editions'), dict) else {}
+        if isinstance(state.get('completed'), dict) and isinstance(disk_state.get('completed'), dict):
+            _merge_completed(state['completed'], disk_state['completed'])
         memory = state.get('editions')
         memory = memory if isinstance(memory, dict) else {}
         loaded = state.get(EDITIONS_LOADED) or set()
@@ -327,12 +358,15 @@ def decide_sync_action(title, author, loans, holds, state, recheck_days=DEFAULT_
     # borrow or leave the existing hold. Do not place a second one.
     loan_hits = matching_entries(loans, title, author)
     if len(loan_hits) > 1:
-        return 'ambiguous_shelf', key, loan_hits
+        # Several editions on loan: download one, return the others.
+        return 'download_multi', key, loan_hits
     if len(loan_hits) == 1:
         return 'download', key, loan_hits[0]
     hold_hits = matching_entries(holds, title, author)
-    if len(hold_hits) > 1:
-        return 'ambiguous_shelf', key, hold_hits
+    tracked = tracked_edition_ids(state, key)
+    if len(hold_hits) > 1 or (hold_hits and len(tracked) > 1):
+        # Holds on several editions of one book (see the edition policy).
+        return 'multi_hold', key, hold_hits
     if len(hold_hits) == 1:
         hold = hold_hits[0]
         if hold.get('ready') or hold_is_ready(hold.get('status', '')):
@@ -393,12 +427,18 @@ def _collect_hold_entries(page):
                 ready = True
         except Exception:
             pass
+        title_id = ''
+        try:
+            title_id = extract_title_id_from_tile(tiles.nth(index)) or ''
+        except Exception:
+            pass
         entries.append({
             'title': title,
             'author': author,
             'status': status,
             'ready': ready,
             'index': index,
+            'title_id': title_id,
         })
     return entries
 
@@ -414,25 +454,27 @@ def _download_result(ok, path, detail, parts=0, title='', author=''):
     }
 
 
-def download_loan_for_sync(page, title, author, opened_from_borrow_success=False, attempts=2):
+def download_loan_for_sync(page, title, author, opened_from_borrow_success=False, attempts=2, media_id=None):
     """Download one loan, retrying once from the shelf when parts are missing.
 
     A retry reopens the player from the shelf loan tile. Part files already
     on disk are kept (same-size parts are skipped), so a retry only has to
-    fill the gaps.
+    fill the gaps. With media_id the loan tile of that OverDrive edition is used.
     """
-    result = _download_loan_once(page, title, author, opened_from_borrow_success)
+    result = _download_loan_once(page, title, author, opened_from_borrow_success, media_id=media_id)
     attempt = 1
     while not result.get('ok') and attempt < attempts and page_is_alive(page):
         attempt += 1
         print(f"  Download not complete ({result.get('detail')}); retrying from the shelf ({attempt}/{attempts}).")
-        retry = _download_loan_once(page, title, author, False)
+        retry = _download_loan_once(page, title, author, False, media_id=media_id)
         if retry.get('ok') or retry.get('path') or not result.get('path'):
             result = retry
+    if media_id:
+        result['media_id'] = str(media_id)
     return result
 
 
-def _download_loan_once(page, title, author, opened_from_borrow_success=False):
+def _download_loan_once(page, title, author, opened_from_borrow_success=False, media_id=None):
     """Open a borrowed audiobook, run the existing download, verify part files.
 
     Does not return the loan. Restores the audiobooks root on config.
@@ -460,7 +502,11 @@ def _download_loan_once(page, title, author, opened_from_borrow_success=False):
     else:
         if not navigate_to_shelf(page):
             return _download_result(False, '', 'could not open the shelf', title=title, author=author)
-        hits = matching_entries(_loan_entries(page), title, author)
+        loans = _loan_entries(page)
+        if media_id:
+            hits = _matching_shelf_rows(loans, title, author, media_id)
+        else:
+            hits = matching_entries(loans, title, author)
         if len(hits) != 1:
             return _download_result(
                 False, '', f'{len(hits)} loan tile(s) matched', title=title, author=author,
@@ -521,8 +567,14 @@ def _save_state_record(state, bucket, key, record, state_path):
     save_sync_state(state, state_path)
 
 
-def _finish_verified_download(page, state, key, download, title, author, summary, state_path):
-    """Return the loan only after part files verify. A short download stays borrowed."""
+def _finish_verified_download(page, state, key, download, title, author, summary, state_path,
+                              media_id='', multi=False):
+    """Return the loan only after part files verify. A short download stays borrowed.
+
+    With several editions in play (multi, or tracked edition holds), the
+    downloaded edition is recorded as the book's chosen edition and the holds
+    on the other editions are cancelled.
+    """
     if not download.get('ok'):
         print(
             f"  Parts not verified ({download.get('detail')}). "
@@ -540,6 +592,7 @@ def _finish_verified_download(page, state, key, download, title, author, summary
         return
     returned = return_audiobook_loan(
         page, download.get('title') or title, download.get('author') or author,
+        **({'media_id': media_id} if media_id else {}),
     )
     record = {
         'title': download.get('title') or title,
@@ -550,9 +603,17 @@ def _finish_verified_download(page, state, key, download, title, author, summary
         'returned': bool(returned),
         'updated_at': _utc_now(),
     }
+    if media_id:
+        record['media_id'] = str(media_id)
     state.setdefault('completed', {})[key] = record
     state.setdefault('errors', {}).pop(key, None)
     save_sync_state(state, state_path)
+    tracked = key in (state.get('edition_holds') or {})
+    if media_id and (multi or tracked):
+        if _record_chosen_edition(state, key, title, media_id, 'first edition that could be borrowed'):
+            save_sync_state(state, state_path)
+    if tracked:
+        _cleanup_edition_holds(page, state, key, title, author, media_id, state_path)
     summary['downloaded'] += 1
     if returned:
         summary['returned'] += 1
@@ -583,16 +644,16 @@ def _sync_one_book(page, title, author, state, state_path, summary,
         title, author, loans, holds, state, recheck_days=recheck_days, now=now,
     )
     print(f"\n[{action}] {title}" + (f" — {author}" if author else ""))
-    if action not in ('borrow', 'place_hold') and isinstance(state.get('deferred'), dict):
+    if action not in ('borrow', 'place_hold', 'multi_hold') and isinstance(state.get('deferred'), dict):
         state['deferred'].pop(key, None)
     loan_limit = loan_limit_from_config(getattr(ld, 'config', None))
-    loan_count = count_shelf_loans(page) if action in ('borrow', 'place_hold') else None
+    loan_count = count_shelf_loans(page) if action in ('borrow', 'place_hold', 'multi_hold') else None
     loan_reserve = reserve_loans_from_config(getattr(ld, 'config', None))
     at_loan_cap = loan_count is not None and loan_count >= loan_limit - loan_reserve
     if loan_count is not None:
         print(f"  Loans on shelf: {loan_count} of {loan_limit} ({loan_reserve} kept free).")
     hold_guard = None
-    if action == 'place_hold':
+    if action in ('place_hold', 'multi_hold'):
         hold_reserve = reserve_holds_from_config(getattr(ld, 'config', None))
         hold_counts = shelf_hold_counts(page)
         hold_limit = (hold_counts[1] if hold_counts and hold_counts[1] else None) \
@@ -610,6 +671,10 @@ def _sync_one_book(page, title, author, state, state_path, summary,
 
     if action == 'skip_done':
         summary['skip_done'] += 1
+        if key in (state.get('edition_holds') or {}):
+            chosen = ((state.get('editions') or {}).get(key) or {}).get('media_id') \
+                or (payload or {}).get('media_id') or ''
+            _cleanup_edition_holds(page, state, key, title, author, chosen, state_path)
         return
     if action == 'skip_not_owned':
         last = (payload or {}).get('last_checked') or 'unknown'
@@ -628,15 +693,105 @@ def _sync_one_book(page, title, author, state, state_path, summary,
         }, state_path)
         summary['waiting'] += 1
         return
-    if action == 'ambiguous_shelf':
-        _save_state_record(state, 'errors', key, {
+    if action == 'download_multi':
+        hits = list(payload or [])
+        ids = [str(h.get('title_id') or '') for h in hits]
+        if not all(ids) or len(set(ids)) != len(ids):
+            _save_state_record(state, 'errors', key, {
+                'title': title,
+                'author': author,
+                'detail': 'more than one loan matched and their editions could not be told apart',
+                'updated_at': _utc_now(),
+            }, state_path)
+            summary['failed'] += 1
+            return
+        pin = str(((state.get('editions') or {}).get(key) or {}).get('media_id') or '')
+        chosen = next((h for h in hits if str(h.get('title_id')) == pin), hits[0])
+        mid = str(chosen.get('title_id'))
+        why = 'the pinned edition' if pin and mid == pin else 'the first one on the shelf'
+        edition_log(f"'{title}': {len(hits)} editions on loan ({', '.join(ids)}); downloading OverDrive {mid}, {why}.")
+        _clear_not_owned(state, key)
+        download = download_loan_for_sync(page, title, author, media_id=mid)
+        _finish_verified_download(page, state, key, download, title, author, summary, state_path,
+                                  media_id=mid, multi=True)
+        if download.get('ok'):
+            for other in hits:
+                other_id = str(other.get('title_id'))
+                if other_id == mid:
+                    continue
+                if return_audiobook_loan(page, other.get('title') or title, other.get('author') or author,
+                                         media_id=other_id):
+                    edition_log(f"returned extra loan: '{title}' OverDrive {other_id}.")
+                else:
+                    edition_log(f"could not return the extra loan '{title}' OverDrive {other_id}; return it in Libby.")
+        return
+    replacing = False
+    if action == 'multi_hold':
+        hits = list(payload or [])
+        shelf_ids = [str(h.get('title_id') or '') for h in hits if h.get('title_id')]
+        if shelf_ids:
+            _track_edition_holds(state, key, title, author, {'held': shelf_ids})
+        ready = [h for h in hits if h.get('ready') or hold_is_ready(h.get('status', ''))]
+        if ready:
+            pick = ready[0]
+            mid = str(pick.get('title_id') or '')
+            if at_loan_cap:
+                edition_log(f"'{title}': hold on OverDrive {mid} is ready, but the loan slot is reserved; "
+                            "leaving it for a later pass.")
+                _record_deferred(state, key, title, author, 'ready hold; loan slot reserved', state_path,
+                                 summary, reason='loan slot reserved')
+                return
+            edition_log(f"hold granted: '{title}' OverDrive {mid} is ready to borrow.")
+            if not navigate_to_shelf(page):
+                raise RuntimeError('could not open the shelf to borrow')
+            fresh = matching_entries(_collect_hold_entries(page), title, author)
+            if mid:
+                fresh = [f for f in fresh if str(f.get('title_id') or '') == mid]
+            if not fresh:
+                _save_state_record(state, 'errors', key, {
+                    'title': title, 'author': author,
+                    'detail': 'ready hold was not on the shelf at borrow time',
+                    'updated_at': _utc_now(),
+                }, state_path)
+                summary['failed'] += 1
+                return
+            tile = audiobook_hold_tiles(page).nth(fresh[0]['index'])
+            borrowed_title = fresh[0].get('title') or title
+            _clear_not_owned(state, key)
+            if not borrow_audiobook_hold(page, tile, borrowed_title):
+                _save_state_record(state, 'errors', key, {
+                    'title': title, 'author': author,
+                    'detail': 'borrow did not complete',
+                    'updated_at': _utc_now(),
+                }, state_path)
+                summary['failed'] += 1
+                return
+            edition_log(f"choice: '{title}' -> OverDrive {mid}, the first edition whose hold came in. Borrowed.")
+            opened = borrow_success_visible(page, borrowed_title)
+            download = download_loan_for_sync(
+                page, borrowed_title, author, opened_from_borrow_success=opened,
+                **({'media_id': mid} if mid else {}),
+            )
+            _finish_verified_download(
+                page, state, key, download, borrowed_title, author, summary, state_path,
+                media_id=mid, multi=True,
+            )
+            return
+        missing = [m for m in tracked_edition_ids(state, key) if m not in shelf_ids]
+        _save_state_record(state, 'holds', key, {
             'title': title,
             'author': author,
-            'detail': 'more than one shelf tile matched',
+            'status': 'waiting',
+            'editions': shelf_ids,
             'updated_at': _utc_now(),
         }, state_path)
-        summary['failed'] += 1
-        return
+        if not missing:
+            summary['waiting'] += 1
+            return
+        edition_log(f"'{title}': edition hold(s) {', '.join(missing)} not on the shelf "
+                    "(cancelled, expired, or deferred); placing them again.")
+        replacing = True
+        action = 'place_hold'  # continue with the place_hold path below
     if action == 'return_only':
         if return_audiobook_loan(page, title, author):
             payload = dict(payload or {})
@@ -657,8 +812,12 @@ def _sync_one_book(page, title, author, state, state_path, summary,
         return
     if action == 'download':
         _clear_not_owned(state, key)
-        download = download_loan_for_sync(page, title, author)
-        _finish_verified_download(page, state, key, download, title, author, summary, state_path)
+        mid = ''
+        if key in (state.get('edition_holds') or {}):
+            mid = str((payload or {}).get('title_id') or '')
+        download = download_loan_for_sync(page, title, author, **({'media_id': mid} if mid else {}))
+        _finish_verified_download(page, state, key, download, title, author, summary, state_path,
+                                  media_id=mid)
         return
     if action == 'borrow' and at_loan_cap:
         print("  Hold is ready, but the loan limit is reached. Leaving it for a later pass.")
@@ -688,18 +847,26 @@ def _sync_one_book(page, title, author, state, state_path, summary,
             }, state_path)
             summary['failed'] += 1
             return
+        mid = ''
+        if key in (state.get('edition_holds') or {}):
+            mid = str(fresh[0].get('title_id') or '')
+            edition_log(f"hold granted: '{title}' OverDrive {mid or '?'} was borrowed.")
         opened = borrow_success_visible(page, borrowed_title)
         download = download_loan_for_sync(
             page, borrowed_title, author, opened_from_borrow_success=opened,
+            **({'media_id': mid} if mid else {}),
         )
         _finish_verified_download(
             page, state, key, download, borrowed_title, author, summary, state_path,
+            media_id=mid,
         )
         return
     if action != 'place_hold':
         summary['failed'] += 1
         return
 
+    if tracked_edition_ids(state, key) and not replacing:
+        edition_log(f"'{title}': tracked edition holds are no longer on the shelf; placing them again.")
     if at_loan_cap:
         # Holds do not count against the loan limit, so a hold is still placed
         # when the title is checked out. An available-now title is deferred.
@@ -709,21 +876,26 @@ def _sync_one_book(page, title, author, state, state_path, summary,
     status = result.get('status')
     matched_title = result.get('title') or title
     matched_author = result.get('author') or author
+    multi_ids = result.get('media_ids')  # set when several editions matched
+    picked_id = str(result.get('media_id') or '') if multi_ids else ''
+    picked = {'media_id': picked_id} if picked_id else {}
     if status == HOLD_BORROWED:
         # Available now: borrow was already clicked. No operator prompt.
         _clear_not_owned(state, key)
         download = download_loan_for_sync(
-            page, matched_title, matched_author, opened_from_borrow_success=True,
+            page, matched_title, matched_author, opened_from_borrow_success=True, **picked,
         )
         _finish_verified_download(
             page, state, key, download, matched_title, matched_author, summary, state_path,
+            media_id=picked_id, multi=bool(multi_ids),
         )
         return
     if status == HOLD_ALREADY_BORROWED:
         _clear_not_owned(state, key)
-        download = download_loan_for_sync(page, matched_title, matched_author)
+        download = download_loan_for_sync(page, matched_title, matched_author, **picked)
         _finish_verified_download(
             page, state, key, download, matched_title, matched_author, summary, state_path,
+            media_id=picked_id, multi=bool(multi_ids),
         )
         return
     if status == HOLD_DEFERRED:
@@ -735,6 +907,8 @@ def _sync_one_book(page, title, author, state, state_path, summary,
         )
         return
     if status == HOLD_DEFERRED_HOLDS:
+        if multi_ids:
+            _track_edition_holds(state, key, title, author, multi_ids)
         _record_deferred(
             state, key, result.get('title') or title, result.get('author') or author,
             'hold slot reserved', state_path, summary, reason='hold slot reserved',
@@ -744,12 +918,16 @@ def _sync_one_book(page, title, author, state, state_path, summary,
         state['deferred'].pop(key, None)
     if status in (HOLD_PLACED, HOLD_ALREADY_ON_HOLD):
         _clear_not_owned(state, key)
-        _save_state_record(state, 'holds', key, {
+        hold_record = {
             'title': matched_title,
             'author': matched_author,
             'status': status,
             'updated_at': _utc_now(),
-        }, state_path)
+        }
+        if multi_ids:
+            _track_edition_holds(state, key, title, author, multi_ids)
+            hold_record['editions'] = list(multi_ids.get('held') or [])
+        _save_state_record(state, 'holds', key, hold_record, state_path)
         state.setdefault('errors', {}).pop(key, None)
         save_sync_state(state, state_path)
         summary['placed'] += 1
@@ -794,6 +972,127 @@ def _record_deferred(state, key, title, author, detail, state_path, summary, rea
     state.setdefault('errors', {}).pop(key, None)
     save_sync_state(state, state_path)
     summary['deferred'] = summary.get('deferred', 0) + 1
+
+
+def tracked_edition_ids(state, key, statuses=('held', 'deferred')):
+    """OverDrive ids of a book's tracked edition holds that are still wanted."""
+    entry = (state.get('edition_holds') or {}).get(key) or {}
+    editions = entry.get('editions') or {}
+    return [mid for mid, info in editions.items() if (info or {}).get('status') in statuses]
+
+
+def _track_edition_holds(state, key, title, author, media_ids):
+    """Remember which editions of one book have holds (or still need one).
+
+    state['edition_holds'][key] = {'title', 'author', 'updated_at',
+    'editions': {media_id: {'status': held|deferred|unholdable|cancel_failed, 'updated_at'}}}
+    """
+    holds = state.get('edition_holds')
+    if not isinstance(holds, dict):
+        holds = state['edition_holds'] = {}
+    entry = holds.setdefault(key, {'title': title, 'author': author, 'editions': {}})
+    editions = entry.setdefault('editions', {})
+    stamp = _utc_now()
+    for mid in media_ids.get('held') or []:
+        if mid:
+            editions[str(mid)] = {'status': 'held', 'updated_at': stamp}
+    for mid in list(media_ids.get('deferred') or []) + list(media_ids.get('failed') or []):
+        if mid:
+            editions[str(mid)] = {'status': 'deferred', 'updated_at': stamp}
+    for mid in media_ids.get('unholdable') or []:
+        if mid and str(mid) not in editions:
+            editions[str(mid)] = {'status': 'unholdable', 'updated_at': stamp}
+    entry['updated_at'] = stamp
+    return entry
+
+
+def _record_chosen_edition(state, key, title, media_id, reason):
+    """Store the automatically chosen edition in the book's editions record."""
+    if not media_id:
+        return False
+    editions = state.get('editions')
+    if not isinstance(editions, dict):
+        editions = state['editions'] = {}
+    current = editions.get(key) if isinstance(editions.get(key), dict) else {}
+    if str(current.get('media_id') or '') == str(media_id):
+        return False
+    editions[key] = {'media_id': str(media_id), 'chosen_at': _utc_now(), 'note': f'automatic: {reason}'}
+    edition_log(f"chosen edition recorded: '{title}' -> OverDrive {media_id} ({reason}).")
+    return True
+
+
+def _cleanup_edition_holds(page, state, key, title, author, chosen_id, state_path):
+    """Cancel the holds on every other tracked edition once one was downloaded.
+
+    A cancel that fails stays tracked as cancel_failed and is retried on the
+    next pass (the book is skip_done by then). Deferred editions that never got
+    a hold are dropped: they are not placed again after a download.
+    """
+    entry = (state.get('edition_holds') or {}).get(key)
+    if not entry:
+        return
+    chosen_id = str(chosen_id or '')
+    editions = entry.setdefault('editions', {})
+    pending = False
+    for mid, info in list(editions.items()):
+        status = (info or {}).get('status')
+        stamp = _utc_now()
+        if chosen_id and mid == chosen_id:
+            editions[mid] = {'status': 'chosen', 'updated_at': stamp}
+            continue
+        if status in ('held', 'cancel_failed'):
+            if cancel_audiobook_hold(page, title, author, media_id=mid):
+                edition_log(
+                    f"hold cancelled: '{title}' OverDrive {mid} "
+                    f"(chosen edition: OverDrive {chosen_id or 'unknown'})."
+                )
+                editions[mid] = {'status': 'cancelled', 'updated_at': stamp}
+            else:
+                edition_log(f"could not cancel the hold on '{title}' OverDrive {mid}; will retry next pass.")
+                editions[mid] = {'status': 'cancel_failed', 'updated_at': stamp}
+                pending = True
+        elif status == 'deferred':
+            editions[mid] = {'status': 'dropped', 'updated_at': stamp}
+    if pending:
+        entry['chosen'] = chosen_id
+        entry['updated_at'] = _utc_now()
+    else:
+        state['edition_holds'].pop(key, None)
+    save_sync_state(state, state_path)
+
+
+def record_manual_download(title, author, download, media_id, returned, state_path=None, now=None):
+    """Manual mode: record the verified download and the picked edition. Returns the key.
+
+    Written under the state lock as a read-modify-write of the file, so a
+    running pass keeps it: save_sync_state merges newer completed records
+    and the editions section from disk.
+    """
+    path = state_path or SYNC_STATE_FILE
+    key = book_sync_key(title, author)
+    stamp = _utc_now(now)
+    record = {
+        'title': download.get('title') or title,
+        'author': download.get('author') or author,
+        'path': download.get('path') or '',
+        'parts': download.get('parts') or 0,
+        'verified': True,
+        'returned': bool(returned),
+        'manual': True,
+        'updated_at': stamp,
+    }
+    if media_id:
+        record['media_id'] = str(media_id)
+    with _state_lock(path):
+        state = load_sync_state(path)
+        state['completed'][key] = record
+        if media_id:
+            state['editions'][key] = {'media_id': str(media_id), 'chosen_at': stamp, 'note': 'manual pick'}
+        for bucket in ('errors', 'deferred'):
+            if isinstance(state.get(bucket), dict):
+                state[bucket].pop(key, None)
+        _atomic_write_state(state, path)
+    return key
 
 
 def _remember_library_key(state_path, key):

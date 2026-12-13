@@ -140,7 +140,9 @@ class TestSyncConfigIdentity(unittest.TestCase):
         }
         try:
             with patch('goodreads_shelf.fetch_want_to_read', fake_fetch):
-                code = libby_sync.sync_goodreads_to_libby(object(), config=loaded)
+                with tempfile.TemporaryDirectory() as folder:
+                    code = libby_sync.sync_goodreads_to_libby(
+                        object(), config=loaded, state_path=os.path.join(folder, 'state.json'))
             self.assertEqual(code, 0)
             self.assertEqual(seen['user'], '42')
             self.assertEqual(seen['directory'], '/mnt/nephila/audiobooks')

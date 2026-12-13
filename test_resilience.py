@@ -690,6 +690,11 @@ class TestSyncHoldReserve(unittest.TestCase):
 
 
 class TestEditionOverride(unittest.TestCase):
+    def setUp(self):
+        # Book records loaded by another test must not leak into these lookups.
+        ld.set_book_editions({})
+        self.addCleanup(ld.set_book_editions, {})
+
     ENTRIES = [
         {'title': 'The Unwanteds', 'author': 'Lisa McMann', 'format': 'audiobook', 'index': 0, 'title_id': '2038255'},
         {'title': 'The Unwanteds', 'author': 'Lisa McMann', 'format': 'audiobook', 'index': 1, 'title_id': '534859'},
@@ -720,6 +725,7 @@ class TestEditionOverride(unittest.TestCase):
         self.assertEqual(chosen['title_id'], '534859')
         self.assertEqual(chosen['index'], 1)
 
-    def test_search_stays_ambiguous_without_override(self):
-        _chosen, status = self._search({})
-        self.assertEqual(status, ld.HOLD_AMBIGUOUS)
+    def test_search_without_override_applies_the_edition_policy(self):
+        editions, status = self._search({})
+        self.assertEqual(status, ld.HOLD_MULTIPLE)
+        self.assertEqual(len(editions), 2)
