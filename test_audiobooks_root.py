@@ -42,18 +42,18 @@ class TestResolveRoot(unittest.TestCase):
     def test_audiobooks_root_beats_download_directory(self):
         path, source = resolve_audiobooks_root({
             'DOWNLOAD_DIRECTORY': '/local/audiobooks',
-            'AUDIOBOOKS_ROOT': '/mnt/nephila/audiobooks',
+            'AUDIOBOOKS_ROOT': '/mnt/nas/audiobooks',
         })
-        self.assertEqual(path, '/mnt/nephila/audiobooks')
+        self.assertEqual(path, '/mnt/nas/audiobooks')
         self.assertEqual(source, 'config:AUDIOBOOKS_ROOT')
 
     def test_env_beats_config(self):
-        os.environ['LIBBY_AUDIOBOOKS_ROOT'] = '/mnt/nephila/audiobooks'
+        os.environ['LIBBY_AUDIOBOOKS_ROOT'] = '/mnt/nas/audiobooks'
         path, source = resolve_audiobooks_root({
             'AUDIOBOOKS_ROOT': '/other',
             'DOWNLOAD_DIRECTORY': '/local',
         })
-        self.assertEqual(path, '/mnt/nephila/audiobooks')
+        self.assertEqual(path, '/mnt/nas/audiobooks')
         self.assertEqual(source, 'env:LIBBY_AUDIOBOOKS_ROOT')
 
     def test_second_env_when_first_is_empty(self):
@@ -66,9 +66,9 @@ class TestResolveRoot(unittest.TestCase):
         os.environ['LIBBY_AUDIOBOOKS_ROOT'] = '/from-env'
         path, source = resolve_audiobooks_root(
             {'AUDIOBOOKS_ROOT': '/from-config'},
-            cli_override='/mnt/nephila/audiobooks',
+            cli_override='/mnt/nas/audiobooks',
         )
-        self.assertEqual(path, '/mnt/nephila/audiobooks')
+        self.assertEqual(path, '/mnt/nas/audiobooks')
         self.assertEqual(source, 'cli')
 
 
@@ -80,8 +80,8 @@ class TestSaveDoesNotFreezeOverride(unittest.TestCase):
             try:
                 save_config({
                     'LIBRARY': 'Example',
-                    'DOWNLOAD_DIRECTORY': '/mnt/nephila/audiobooks',
-                    'AUDIOBOOKS_ROOT': '/mnt/nephila/audiobooks',
+                    'DOWNLOAD_DIRECTORY': '/mnt/nas/audiobooks',
+                    'AUDIOBOOKS_ROOT': '/mnt/nas/audiobooks',
                     '_AUDIOBOOKS_ROOT_SOURCE': 'cli',
                     '_SAVED_DOWNLOAD_DIRECTORY': '/local/audiobooks',
                 })
@@ -90,7 +90,7 @@ class TestSaveDoesNotFreezeOverride(unittest.TestCase):
             finally:
                 libby_download.CONFIG_FILE = original
         self.assertEqual(saved['DOWNLOAD_DIRECTORY'], '/local/audiobooks')
-        self.assertEqual(saved['AUDIOBOOKS_ROOT'], '/mnt/nephila/audiobooks')
+        self.assertEqual(saved['AUDIOBOOKS_ROOT'], '/mnt/nas/audiobooks')
         self.assertNotIn('_AUDIOBOOKS_ROOT_SOURCE', saved)
         self.assertNotIn('_SAVED_DOWNLOAD_DIRECTORY', saved)
         self.assertEqual(saved['LIBRARY'], 'Example')

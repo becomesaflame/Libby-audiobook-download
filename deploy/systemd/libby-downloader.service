@@ -1,0 +1,29 @@
+# Generic unit. Copy to /etc/systemd/system/libby-downloader.service and edit
+# every placeholder before enabling.
+#
+# This unit does not start a desktop session. scripts/libby-start.sh launches
+# Xvfb on LIBBY_DISPLAY (default :99) for Chrome. Install the xvfb package.
+# Do not point DISPLAY at a session the machine parks when it is idle.
+#
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now libby-downloader.service
+#   journalctl -u libby-downloader.service -f
+
+[Unit]
+Description=Libby audiobook downloader
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=YOUR_USER
+WorkingDirectory=/path/to/Libby-audiobook-download
+EnvironmentFile=-/path/to/Libby-audiobook-download/scripts/libby-sync.env
+ExecStart=/path/to/Libby-audiobook-download/scripts/libby-start.sh --foreground
+Restart=on-failure
+RestartSec=30
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

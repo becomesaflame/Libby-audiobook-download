@@ -1,0 +1,19 @@
+{
+    "LIBRARY_CARD_NUMBER": "YOUR_CARD_NUMBER",
+    "LIBBY_PASSWORD": "YOUR_PIN",
+    "LIBRARY": "Your Library Name",
+    "LIBBY_LIBRARY_KEY": "your-library-key",
+    "LIBRARY_SEARCH_RESULT_INDEX": 0,
+    "LIBRARY_CARD_USAGE_OPTION_INDEX": 0,
+    "DOWNLOAD_DIRECTORY": "/mnt/nas/audiobooks",
+    "AUDIOBOOKS_ROOT": "/mnt/nas/audiobooks",
+    "GOODREADS_USER_ID": "YOUR_GOODREADS_USER_ID",
+    "GOODREADS_SHELF": "to-read",
+    "GOODREADS_METHOD": "widget",
+    "LIBBY_RECHECK_DAYS": 30,
+    "LIBBY_EDITION_OVERRIDES": {},
+    "LIBBY_HOLD_LIMIT": 10,
+    "LIBBY_LOAN_LIMIT": 10,
+    "LIBBY_RESERVE_HOLDS": 1,
+    "LIBBY_RESERVE_LOANS": 1
+}

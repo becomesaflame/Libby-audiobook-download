@@ -139,7 +139,7 @@ class TestSyncConfigIdentity(unittest.TestCase):
             'GOODREADS_USER_ID': '42',
             'GOODREADS_SHELF': 'to-read',
             'GOODREADS_METHOD': 'widget',
-            'DOWNLOAD_DIRECTORY': '/mnt/nephila/audiobooks',
+            'DOWNLOAD_DIRECTORY': '/mnt/nas/audiobooks',
             'LIBBY_LIBRARY_KEY': 'bpl',
         }
         try:
@@ -149,7 +149,7 @@ class TestSyncConfigIdentity(unittest.TestCase):
                         object(), config=loaded, state_path=os.path.join(folder, 'state.json'))
             self.assertEqual(code, 0)
             self.assertEqual(seen['user'], '42')
-            self.assertEqual(seen['directory'], '/mnt/nephila/audiobooks')
+            self.assertEqual(seen['directory'], '/mnt/nas/audiobooks')
             self.assertEqual(libby_sync.ld.config['GOODREADS_USER_ID'], '42')
         finally:
             libby_download.config = original_config
