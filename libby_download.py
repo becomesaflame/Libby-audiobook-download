@@ -5992,12 +5992,21 @@ def wayland_reachable(environ=None):
     return bool(environ.get('XDG_RUNTIME_DIR') or os.path.isabs(name)) and _socket_reachable(path)
 
 
-def free_private_display(exists=os.path.exists):
-    """The first free X display number from :67 up (never :66)."""
-    for number in PRIVATE_DISPLAY_RANGE:
+def free_private_display(exists=os.path.exists, environ=None):
+    """The first free X display number from :67 up (never :66).
+
+    LIBBY_PRIVATE_DISPLAY_START moves the start higher (for example 70) to keep out of numbers another
+    tool on the machine uses. A value below 67 is ignored.
+    """
+    environ = os.environ if environ is None else environ
+    try:
+        start = max(int(str(environ.get('LIBBY_PRIVATE_DISPLAY_START', '')).strip() or 67), 67)
+    except ValueError:
+        start = 67
+    for number in range(start, PRIVATE_DISPLAY_RANGE.stop):
         if not exists(f'/tmp/.X11-unix/X{number}') and not exists(f'/tmp/.X{number}-lock'):
             return f':{number}'
-    raise RuntimeError('No free private X display between :67 and :99.')
+    raise RuntimeError(f'No free private X display between :{start} and :{PRIVATE_DISPLAY_RANGE.stop - 1}.')
 
 
 class DisplayPlan:

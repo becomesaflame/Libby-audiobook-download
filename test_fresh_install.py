@@ -304,6 +304,13 @@ class TestSyncDisplay(unittest.TestCase):
     def test_free_display_never_picks_the_loop_display(self):
         self.assertEqual(ld.free_private_display(exists=lambda p: False), ':67')
 
+    def test_private_display_start_can_be_raised_but_not_lowered(self):
+        self.assertEqual(ld.free_private_display(exists=lambda p: False, environ={'LIBBY_PRIVATE_DISPLAY_START': '70'}), ':70')
+        self.assertEqual(ld.free_private_display(exists=lambda p: False, environ={'LIBBY_PRIVATE_DISPLAY_START': '12'}), ':67')
+        self.assertEqual(ld.free_private_display(exists=lambda p: False, environ={'LIBBY_PRIVATE_DISPLAY_START': 'x'}), ':67')
+        taken = {'/tmp/.X11-unix/X70'}
+        self.assertEqual(ld.free_private_display(exists=lambda p: p in taken, environ={'LIBBY_PRIVATE_DISPLAY_START': '70'}), ':71')
+
     def test_missing_xvfb_is_a_clear_message_and_exit_4(self):
         with Printed() as out, patch.object(ld, 'prepare_sync_display', side_effect=FileNotFoundError('Xvfb')):
             code = ld.run(sync=True)
