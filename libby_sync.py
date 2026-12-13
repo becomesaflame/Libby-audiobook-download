@@ -242,7 +242,7 @@ def _read_disk_editions(path):
 
 
 def _merge_completed(memory, disk):
-    """Keep completed records written by another process (manual mode).
+    """Keep completed records written by another process (CLI mode).
 
     A disk record memory lacks is kept; a disk record with a newer
     updated_at than memory's replaces it. memory is changed in place.
@@ -274,7 +274,7 @@ def save_sync_state(state, path=None):
     memory loaded from disk but disk no longer has is dropped (it was cleared
     elsewhere). Entries set in memory since the load are written.
 
-    Completed records are merged too, so a book finished by manual mode while
+    Completed records are merged too, so a book finished by CLI mode while
     a pass runs is not overwritten (see _merge_completed).
     """
     path = path or SYNC_STATE_FILE
@@ -639,7 +639,7 @@ def _sync_one_book(page, title, author, state, state_path, summary,
                    recheck_days=DEFAULT_RECHECK_DAYS, now=None):
     """Handle one Goodreads title. Takes the book's claim first.
 
-    A book that manual mode or the interactive menu is downloading is skipped
+    A book that CLI mode or interactive mode is downloading is skipped
     entirely, and while this pass works on a book those modes refuse it.
     """
     try:
@@ -1102,8 +1102,8 @@ def _cleanup_edition_holds(page, state, key, title, author, chosen_id, state_pat
     save_sync_state(state, state_path)
 
 
-def record_manual_download(title, author, download, media_id, returned, state_path=None, now=None):
-    """Manual mode: record the verified download and the picked edition. Returns the key.
+def record_cli_download(title, author, download, media_id, returned, state_path=None, now=None):
+    """CLI mode: record the verified download and the picked edition. Returns the key.
 
     Written under the state lock as a read-modify-write of the file, so a
     running pass keeps it: save_sync_state merges newer completed records
@@ -1119,7 +1119,7 @@ def record_manual_download(title, author, download, media_id, returned, state_pa
         'parts': download.get('parts') or 0,
         'verified': True,
         'returned': bool(returned),
-        'manual': True,
+        'cli': True,
         'updated_at': stamp,
     }
     if media_id:
@@ -1128,7 +1128,7 @@ def record_manual_download(title, author, download, media_id, returned, state_pa
         state = load_sync_state(path)
         state['completed'][key] = record
         if media_id:
-            state['editions'][key] = {'media_id': str(media_id), 'chosen_at': stamp, 'note': 'manual pick'}
+            state['editions'][key] = {'media_id': str(media_id), 'chosen_at': stamp, 'note': 'CLI pick'}
         for bucket in ('errors', 'deferred'):
             if isinstance(state.get(bucket), dict):
                 state[bucket].pop(key, None)

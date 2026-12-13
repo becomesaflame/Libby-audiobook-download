@@ -5120,9 +5120,9 @@ def sign_in_to_libby(page, sync=False):
 def run(sync=False, audiobooks_root=None, recheck_days=30, limit=None, headless=False, extra_launch_args=()):
     """Main function to execute the automation script.
 
-    sync=True polls Goodreads and does not prompt. The interactive shelf
-    menu runs when sync is false (headless and extra_launch_args are its screen
-    choices; see choose_display). The menu takes a per-book claim while it
+    sync=True polls Goodreads and does not prompt. Interactive mode (the shelf
+    menu) runs when sync is false (headless and extra_launch_args are its screen
+    choices; see choose_display). Interactive mode takes a per-book claim while it
     downloads, and skips a book the sync loop is working on. audiobooks_root overrides the output folder
     for this process (see resolve_audiobooks_root). recheck_days is how long
     to wait before searching again for a title the library does not carry.
@@ -5425,7 +5425,7 @@ def run(sync=False, audiobooks_root=None, recheck_days=30, limit=None, headless=
                         downloaded_this_session.append(selected_title)
                         navigate_to_shelf(page, base_download_dir)
                         continue
-                    claim_log(f"interactive menu claimed '{selected_title}'.")
+                    claim_log(f"interactive mode claimed '{selected_title}'.")
 
                     if opened_from_borrow_success:
                         title_metadata = {
@@ -5545,7 +5545,7 @@ def _read_config_file_quiet():
 
 
 # --- Hands-on safety: per-book claims, display choice, logs, artifact folders ---
-# The sync loop and the two hands-on modes (the no-flag menu and --manual) can
+# The sync loop and the two hands-on modes (interactive mode and CLI mode, --title) can
 # run at the same time. They never work on the same book at once: each takes a
 # claim file under ./locks for the book it is working on.
 CLAIMS_DIR = 'locks'
@@ -5567,7 +5567,7 @@ class BookClaimBusy(Exception):
 
 
 def describe_claim_holder(holder):
-    owner = {'sync': 'the sync loop', 'manual': 'manual mode', 'interactive': 'the interactive menu'}.get(
+    owner = {'sync': 'the sync loop', 'cli': 'CLI mode', 'interactive': 'interactive mode'}.get(
         holder.get('owner'), holder.get('owner') or 'another process')
     names = holder.get('names') or []
     book = (names[0].get('title') if names else '') or holder.get('key') or 'this book'
@@ -5758,7 +5758,7 @@ def _write_claim(path, data):
 def acquire_book_claim(owner, title, author='', media_ids=(), names=()):
     """Take the claim for one book, or raise BookClaimBusy.
 
-    owner is 'sync', 'manual', or 'interactive'. The overlap check and the
+    owner is 'sync', 'cli', or 'interactive'. The overlap check and the
     file write happen under one lock, so two processes cannot both win.
     """
     directory = CLAIMS_DIR
@@ -5874,7 +5874,7 @@ class DisplayPlan:
 
 def choose_display(display=None, private=False, headless=False, environ=None,
                    x_reachable=None, wl_reachable=None, free=None):
-    """Pick the screen for --manual or the interactive menu.
+    """Pick the screen for --title or interactive mode.
 
     Flags force a choice (only one at a time): --display X uses that screen,
     --private-display starts a private Xvfb, --headless uses no screen.
@@ -6008,14 +6008,14 @@ def log_target_for_argv(argv):
     """(path, mode) of the log a command line writes, or None for no log.
 
     --sync keeps libby_run.log (rewritten each run). The edition commands only
-    edit the state file. --manual and the interactive menu each append to
+    edit the state file. --title and interactive mode each append to
     their own log, so neither truncates libby_run.log.
     """
     flags = {a.split('=')[0] for a in argv}
     if flags & {'--set-edition', '--clear-edition'}:
         return None
-    if '--manual' in flags:
-        return MANUAL_LOG_FILE, 'a'
+    if '--title' in flags:
+        return CLI_LOG_FILE, 'a'
     if '--sync' in flags:
         return RUN_LOG_FILE, 'w'
     return INTERACTIVE_LOG_FILE, 'a'
@@ -6038,8 +6038,8 @@ def run_with_log(log_path, mode, entry):
     return code
 
 
-def cmd_menu(args):
-    """The original interactive menu, on the screen choose_display picks."""
+def cmd_interactive(args):
+    """The original interactive mode, on the screen choose_display picks."""
     try:
         plan = choose_display(args.display, args.private_display, args.headless)
         handle = apply_display_plan(plan)
@@ -6061,8 +6061,8 @@ def cmd_menu(args):
     return 0
 
 
-# --- Manual mode: the user borrowed the book in Libby and picks the edition ---
-MANUAL_LOG_FILE = 'libby_manual.log'
+# --- CLI mode: the user borrowed the book in Libby and picks the edition ---
+CLI_LOG_FILE = 'libby_cli.log'
 
 
 def parse_edition_details(item):
@@ -6203,7 +6203,7 @@ def find_loan_for_edition(loans, media_id, title, author=''):
     return hits[0] if len(hits) == 1 else None
 
 
-def manual_config_problems(cfg):
+def cli_config_problems(cfg):
     problems = []
     for field in ('LIBRARY_CARD_NUMBER', 'LIBBY_PASSWORD', 'LIBRARY', 'DOWNLOAD_DIRECTORY'):
         if not (cfg or {}).get(field):
@@ -6245,10 +6245,10 @@ def masked_stream(stream):
     return _SecretMaskStream(stream, saved.get('LIBRARY_CARD_NUMBER'), saved.get('LIBBY_PASSWORD'))
 
 
-def run_manual(title, author='', pick=None, media_id=None, list_only=False, audiobooks_root=None,
+def run_cli(title, author='', pick=None, media_id=None, list_only=False, audiobooks_root=None,
                headless=False, display=None, private_display=False, state_path=None, input_fn=input,
                browser_factory=None):
-    """Manual mode. Returns an exit code.
+    """CLI mode. Returns an exit code.
 
     0 done (or listed), 1 download/verify/return problem (loan left as is),
     2 bad input or config, 3 the chosen edition is not on the loans shelf,
@@ -6256,18 +6256,18 @@ def run_manual(title, author='', pick=None, media_id=None, list_only=False, audi
     mode) is working on this book. Never borrows or places a hold.
 
     The screen follows choose_display: a real desktop when there is one,
-    else a private Xvfb. Debug screenshots go to debug/manual and
-    snapshots/manual. browser_factory (tests) returns (page, close_fn).
+    else a private Xvfb. Debug screenshots go to debug/cli and
+    snapshots/cli. browser_factory (tests) returns (page, close_fn).
     """
     global config
     config = load_config(interactive=False, cli_audiobooks_root=audiobooks_root)
-    problems = manual_config_problems(config)
+    problems = cli_config_problems(config)
     if problems:
-        print("Manual mode needs a saved config. Nothing was done.")
+        print("CLI mode needs a saved config. Nothing was done.")
         for problem in problems:
             print(f"  - {problem}")
         return 2
-    print(f"Manual mode for '{title}'" + (f" by {author}" if author else '')
+    print(f"CLI mode for '{title}'" + (f" by {author}" if author else '')
           + (" (list only)." if list_only else '.'))
 
     handle = None
@@ -6309,7 +6309,7 @@ def run_manual(title, author='', pick=None, media_id=None, list_only=False, audi
 
     claim = None
     try:
-        with artifact_subdir('manual'):
+        with artifact_subdir('cli'):
             try:
                 page, close_fn = browser_factory()
             except Exception as exc:
@@ -6347,32 +6347,32 @@ def run_manual(title, author='', pick=None, media_id=None, list_only=False, audi
                 return 3
 
             claim, busy = claim_book_for_hands_on(
-                'manual', title, author, media_ids=[chosen_id],
+                'cli', title, author, media_ids=[chosen_id],
                 names=[{'title': loan.get('title') or title, 'author': loan.get('author') or author}],
             )
             if claim is None:
                 print(busy)
                 return CLAIM_BUSY_EXIT
-            claim_log(f"manual mode claimed '{title}' (OverDrive {chosen_id}).")
+            claim_log(f"CLI mode claimed '{title}' (OverDrive {chosen_id}).")
 
-            from libby_sync import download_loan_for_sync, record_manual_download
+            from libby_sync import download_loan_for_sync, record_cli_download
             download = download_loan_for_sync(
                 page, loan.get('title') or title, loan.get('author') or author, media_id=chosen_id or None,
             )
             if not download.get('ok'):
                 print(
                     f"Parts not verified ({download.get('detail')}). The loan stays checked out; "
-                    "run manual mode again to fill the gaps."
+                    "run CLI mode again to fill the gaps."
                 )
                 return 1
             returned = return_audiobook_loan(
                 page, download.get('title') or title, download.get('author') or author,
                 media_id=chosen_id or None,
             )
-            key = record_manual_download(
+            key = record_cli_download(
                 title, author, download, chosen_id, returned, state_path=state_path,
             )
-            edition_log(f"manual choice: '{title}' -> OverDrive {chosen_id}; recorded under {key!r}.")
+            edition_log(f"CLI choice: '{title}' -> OverDrive {chosen_id}; recorded under {key!r}.")
             print(
                 f"Verified {download.get('parts') or 0} part(s) in {download.get('path')}"
                 + (" and returned the loan." if returned else ". The return did not complete; return it in Libby.")
@@ -6389,12 +6389,12 @@ def run_manual(title, author='', pick=None, media_id=None, list_only=False, audi
             handle.close()
 
 
-def cmd_manual(args):
+def cmd_cli(args):
     if args.pick is not None and args.media_id:
         print('Pass either --pick or --media-id, not both.')
         return 2
-    return run_manual(
-        args.manual, author=args.author, pick=args.pick, media_id=args.media_id,
+    return run_cli(
+        args.title, author=args.author, pick=args.pick, media_id=args.media_id,
         list_only=args.list_only, audiobooks_root=args.audiobooks_root,
         headless=args.headless, display=args.display, private_display=args.private_display,
     )
@@ -6451,7 +6451,7 @@ def cmd_edition(args):
 
 def main(argv=None):
     """CLI entry. No flags keeps the interactive Libby download flow."""
-    parser = argparse.ArgumentParser(description='Download Libby audiobooks.')
+    parser = argparse.ArgumentParser(description='Download Libby audiobooks.', allow_abbrev=False)
     parser.add_argument(
         '--list-goodreads',
         action='store_true',
@@ -6522,25 +6522,25 @@ def main(argv=None):
     parser.add_argument(
         '--media-id',
         default=None,
-        help='OverDrive media id of the chosen audiobook edition, for --set-edition or --manual.',
+        help='OverDrive media id of the chosen audiobook edition, for --set-edition or --title.',
     )
     parser.add_argument(
-        '--manual',
+        '--title',
         metavar='TITLE',
         default=None,
         help=(
-            'Manual mode for a book you already borrowed in Libby: list the matching '
+            'CLI mode for a book you already borrowed in Libby: list the matching '
             'audiobook editions, pick one (prompt, --pick N, or --media-id ID), check it is '
             'on your loans shelf, download and verify it, return it, and record the pick. '
-            'Never borrows. Uses its own browser, display (:67) and log (libby_manual.log).'
+            'Never borrows. Uses its own browser, display (:67) and log (libby_cli.log).'
         ),
     )
     parser.add_argument('--pick', type=int, default=None,
-                        help='With --manual, the edition number from the list.')
+                        help='With --title, the edition number from the list.')
     parser.add_argument('--list-only', action='store_true',
-                        help='With --manual, only list the editions; touch nothing else.')
+                        help='With --title, only list the editions; touch nothing else.')
     parser.add_argument('--headless', action='store_true',
-                        help='Hands-on modes (--manual and the menu): run Chrome headless, with no screen.')
+                        help='Hands-on modes (CLI mode, --title, and interactive mode): run Chrome headless, with no screen.')
     parser.add_argument('--display', default=None, metavar='X',
                         help='Hands-on modes: use this X display (for example :0). Never the sync loop\'s :66. '
                              'Without a flag the real screen (DISPLAY or WAYLAND_DISPLAY) is used when reachable, '
@@ -6557,13 +6557,13 @@ def main(argv=None):
     screen_flags = bool(args.display or args.private_display or args.headless)
     if screen_flags and (args.sync or args.list_goodreads):
         print('--display, --private-display, and --headless are for the hands-on modes '
-              '(--manual and the menu). Automatic mode stays on its own display.')
+              '(--title, CLI mode, and interactive mode). Automatic mode stays on its own display.')
         return 2
-    if args.manual is not None:
+    if args.title is not None:
         if args.set_edition is not None or args.clear_edition is not None or args.sync or args.list_goodreads:
-            print('--manual cannot be combined with --sync, --list-goodreads, or the edition commands.')
+            print('--title cannot be combined with --sync, --list-goodreads, or the edition commands.')
             return 2
-        return cmd_manual(args)
+        return cmd_cli(args)
     if args.set_edition is not None or args.clear_edition is not None:
         return cmd_edition(args)
     if args.list_goodreads and args.sync:
@@ -6583,7 +6583,7 @@ def main(argv=None):
             recheck_days=recheck_days, limit=args.limit,
         )
         return code if isinstance(code, int) else 1
-    return cmd_menu(args)
+    return cmd_interactive(args)
 
 
 # --- How to Run ---

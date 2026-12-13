@@ -60,7 +60,7 @@ class ClaimCase(unittest.TestCase):
         proc.wait()
         return proc.pid
 
-    def plant(self, owner='manual', title=TITLE, author=AUTHOR, media_ids=(), pid=None, age=0, name='planted'):
+    def plant(self, owner='cli', title=TITLE, author=AUTHOR, media_ids=(), pid=None, age=0, name='planted'):
         data = ld._build_claim(owner, title, author, media_ids)
         data['pid'] = pid if pid is not None else os.getpid()
         data['started_ts'] -= age
@@ -73,10 +73,10 @@ class ClaimCase(unittest.TestCase):
 
 class TestClaims(ClaimCase):
     def test_claim_and_release(self):
-        claim = ld.acquire_book_claim('manual', TITLE, AUTHOR, media_ids=[A])
+        claim = ld.acquire_book_claim('cli', TITLE, AUTHOR, media_ids=[A])
         self.assertEqual(len(self.files()), 1)
         data = read_json(claim.path)
-        self.assertEqual((data['owner'], data['pid'], data['key']), ('manual', os.getpid(), 'the unwanteds|mcmann'))
+        self.assertEqual((data['owner'], data['pid'], data['key']), ('cli', os.getpid(), 'the unwanteds|mcmann'))
         self.assertEqual(data['media_ids'], [A])
         self.assertIn('started', data)
         claim.release()
@@ -92,13 +92,13 @@ class TestClaims(ClaimCase):
     def test_second_claim_on_the_same_book_is_busy(self):
         with ld.acquire_book_claim('sync', TITLE, AUTHOR):
             with self.assertRaises(ld.BookClaimBusy) as ctx:
-                ld.acquire_book_claim('manual', TITLE, 'McMann, Lisa')
+                ld.acquire_book_claim('cli', TITLE, 'McMann, Lisa')
         self.assertIn('the sync loop', str(ctx.exception))
         self.assertIn(str(os.getpid()), str(ctx.exception))
 
     def test_other_books_do_not_collide(self):
         with ld.acquire_book_claim('sync', 'Dune', 'Frank Herbert'):
-            claim = ld.acquire_book_claim('manual', TITLE, AUTHOR)
+            claim = ld.acquire_book_claim('cli', TITLE, AUTHOR)
             claim.release()
 
     def test_stale_claim_with_a_dead_pid_is_ignored_and_removed(self):
@@ -140,15 +140,15 @@ class TestClaims(ClaimCase):
         mine = ld.acquire_book_claim('sync', 'Goodreads Name', AUTHOR)
         mine.update([{'title': 'Shelf Name', 'author': AUTHOR}], [A])
         with self.assertRaises(ld.BookClaimBusy):
-            ld.acquire_book_claim('manual', 'Shelf Name', AUTHOR)
+            ld.acquire_book_claim('cli', 'Shelf Name', AUTHOR)
         with self.assertRaises(ld.BookClaimBusy):
-            ld.acquire_book_claim('manual', 'Unrelated', '', media_ids=[A])
+            ld.acquire_book_claim('cli', 'Unrelated', '', media_ids=[A])
         mine.release()
 
     def test_check_others_ignores_its_own_claim(self):
         mine = ld.acquire_book_claim('sync', TITLE, AUTHOR)
         mine.check_others(TITLE, AUTHOR)
-        other = self.plant(owner='manual', title='Elsewhere', author='Someone', media_ids=[B], name='o')
+        other = self.plant(owner='cli', title='Elsewhere', author='Someone', media_ids=[B], name='o')
         mine.check_others(TITLE, AUTHOR, [A])
         with self.assertRaises(ld.BookClaimBusy):
             mine.check_others(TITLE, AUTHOR, [B])
@@ -203,14 +203,14 @@ class TestLoopClaims(ClaimCase):
         self.assertFalse(os.path.exists(self.state_path))
 
     def test_loop_skips_a_book_a_hand_mode_is_downloading(self):
-        self.plant(owner='manual', media_ids=[A])
+        self.plant(owner='cli', media_ids=[A])
         loans = [{'title': TITLE, 'author': AUTHOR, 'title_id': A, 'index': 0}]
         out = self.run_book(loans=loans)
         self.assert_untouched()
         self.assertEqual(self.summary['claimed'], 1)
         self.assertIn("[claim] skipping 'The Unwanteds'", out.text())
-        self.assertIn('manual mode', out.text())
-        self.assertEqual(self.files(), ['manual-planted.claim'])   # the loop took no claim of its own
+        self.assertIn('CLI mode', out.text())
+        self.assertEqual(self.files(), ['cli-planted.claim'])   # the loop took no claim of its own
 
     def test_loop_skips_every_action_for_a_claimed_book(self):
         # no hold, no edition action, no return of extra loans
@@ -229,7 +229,7 @@ class TestLoopClaims(ClaimCase):
         self.assert_untouched()
 
     def test_loop_skips_when_the_shelf_names_the_book_differently(self):
-        self.plant(owner='manual', title='A Completely Different Title', author='Nobody', media_ids=[A])
+        self.plant(owner='cli', title='A Completely Different Title', author='Nobody', media_ids=[A])
         loans = [{'title': TITLE, 'author': AUTHOR, 'title_id': A, 'index': 0}]
         out = self.run_book(loans=loans)
         self.assert_untouched()
@@ -248,7 +248,7 @@ class TestLoopClaims(ClaimCase):
         self.assertEqual(self.files(), [])
 
     def test_loop_ignores_a_stale_hand_claim(self):
-        self.plant(owner='manual', pid=self.dead_pid())
+        self.plant(owner='cli', pid=self.dead_pid())
         self.run_book(loans=[{'title': TITLE, 'author': AUTHOR, 'title_id': A, 'index': 0}])
         self.calls['download'].assert_called_once()
 
@@ -257,13 +257,13 @@ class TestLoopClaims(ClaimCase):
 
         def place(page, title, author='', allow_borrow=True, hold_guard=None):
             seen['claims'] = [d['owner'] for _p, d in ld.live_claims()]
-            seen['manual'] = ld.claim_book_for_hands_on('manual', TITLE, 'McMann, Lisa', media_ids=[A])
+            seen['cli'] = ld.claim_book_for_hands_on('cli', TITLE, 'McMann, Lisa', media_ids=[A])
             seen['interactive'] = ld.claim_book_for_hands_on('interactive', TITLE + ': Book 1', AUTHOR)
             return {'status': ld.HOLD_PLACED, 'title': TITLE, 'author': AUTHOR}
 
         self.run_book(place_side_effect=place)
         self.assertEqual(seen['claims'], ['sync'])
-        for mode in ('manual', 'interactive'):
+        for mode in ('cli', 'interactive'):
             claim, message = seen[mode]
             self.assertIsNone(claim)
             self.assertIn('the sync loop', message)
@@ -308,7 +308,7 @@ class TestHandModeRefuses(ClaimCase):
         {'title': TITLE, 'author': AUTHOR, 'format': 'audiobook', 'index': 1, 'title_id': B},
     ]
 
-    def run_manual(self, loans, list_only=False, pick=1, download_side_effect=None):
+    def run_cli(self, loans, list_only=False, pick=1, download_side_effect=None):
         closed = []
         state_path = os.path.join(self._tmp.name, 'state.json')
         with Printed() as out, patch.object(ld, 'config', {}), \
@@ -319,15 +319,15 @@ class TestHandModeRefuses(ClaimCase):
                 patch('libby_download.return_audiobook_loan', return_value=True) as returned, \
                 patch('libby_sync.download_loan_for_sync', side_effect=download_side_effect or (
                     lambda *a, **k: {'ok': True, 'path': '/tmp/b', 'parts': 2, 'title': TITLE, 'author': AUTHOR})) as dl:
-            code = ld.run_manual(TITLE, AUTHOR, pick=pick, list_only=list_only, state_path=state_path,
+            code = ld.run_cli(TITLE, AUTHOR, pick=pick, list_only=list_only, state_path=state_path,
                                  browser_factory=lambda: (MagicMock(), lambda: closed.append(1)))
         return code, out, dl, returned, closed
 
     LOANS = [{'title': TITLE, 'author': AUTHOR, 'title_id': A, 'index': 0}]
 
-    def test_manual_refuses_while_the_loop_holds_the_book(self):
+    def test_cli_refuses_while_the_loop_holds_the_book(self):
         loop = ld.acquire_book_claim('sync', TITLE, AUTHOR)
-        code, out, dl, returned, closed = self.run_manual(self.LOANS)
+        code, out, dl, returned, closed = self.run_cli(self.LOANS)
         loop.release()
         self.assertEqual(code, ld.CLAIM_BUSY_EXIT)
         self.assertIn("Not touching 'The Unwanteds'", out.text())
@@ -337,7 +337,7 @@ class TestHandModeRefuses(ClaimCase):
         self.assertEqual(closed, [1])
         self.assertFalse(os.path.exists(os.path.join(self._tmp.name, 'state.json')))
 
-    def test_manual_claims_during_the_download_and_releases_after(self):
+    def test_cli_claims_during_the_download_and_releases_after(self):
         seen = {}
 
         def download(*args, **kwargs):
@@ -346,25 +346,25 @@ class TestHandModeRefuses(ClaimCase):
                 ld.acquire_book_claim('sync', TITLE, AUTHOR)
             return {'ok': True, 'path': '/tmp/b', 'parts': 2, 'title': TITLE, 'author': AUTHOR}
 
-        code, out, *_ = self.run_manual(self.LOANS, download_side_effect=download)
+        code, out, *_ = self.run_cli(self.LOANS, download_side_effect=download)
         self.assertEqual(code, 0)
-        self.assertEqual(seen['claims'], [('manual', [A])])
+        self.assertEqual(seen['claims'], [('cli', [A])])
         self.assertEqual(self.files(), [])
 
-    def test_manual_releases_after_a_failed_download(self):
-        code, *_ = self.run_manual(self.LOANS, download_side_effect=lambda *a, **k: {'ok': False, 'detail': 'x'})
+    def test_cli_releases_after_a_failed_download(self):
+        code, *_ = self.run_cli(self.LOANS, download_side_effect=lambda *a, **k: {'ok': False, 'detail': 'x'})
         self.assertEqual(code, 1)
         self.assertEqual(self.files(), [])
 
     def test_list_only_takes_no_claim(self):
         with patch('libby_download.acquire_book_claim') as acquire:
-            code, *_ = self.run_manual(self.LOANS, list_only=True)
+            code, *_ = self.run_cli(self.LOANS, list_only=True)
         self.assertEqual(code, 0)
         acquire.assert_not_called()
 
     def test_not_on_loan_exits_before_claiming(self):
         with patch('libby_download.acquire_book_claim') as acquire:
-            code, *_ = self.run_manual(self.LOANS, pick=2)
+            code, *_ = self.run_cli(self.LOANS, pick=2)
         self.assertEqual(code, 3)
         acquire.assert_not_called()
 
@@ -478,7 +478,7 @@ class TestScreenFlagsInTheCli(unittest.TestCase):
         run.assert_not_called()
         self.assertIn('only one of', out.text())
 
-    def test_menu_runs_on_the_chosen_screen_with_its_own_artifact_folders(self):
+    def test_interactive_mode_runs_on_the_chosen_screen_with_its_own_artifact_folders(self):
         seen = {}
 
         def fake_run(**kwargs):
@@ -504,7 +504,7 @@ class TestScreenFlagsInTheCli(unittest.TestCase):
         self.assertEqual((ld.DEBUG_SCREENSHOT_DIR, ld.SNAPSHOT_DIR), ('debug', 'snapshots'))
         self.assertTrue(ld._SCREEN_VISIBLE)
 
-    def test_menu_on_a_real_screen_has_no_private_warning(self):
+    def test_interactive_mode_on_a_real_screen_has_no_private_warning(self):
         plan = ld.DisplayPlan('real', ':0', 'DISPLAY=:0')
         with Printed() as out, patch('libby_download.choose_display', return_value=plan), \
                 patch('libby_download.apply_display_plan', return_value=MagicMock()), \
@@ -513,7 +513,7 @@ class TestScreenFlagsInTheCli(unittest.TestCase):
         self.assertNotIn('option M', out.text())
         self.assertFalse(run.call_args.kwargs['headless'])
 
-    def test_menu_headless_and_bad_display(self):
+    def test_interactive_mode_headless_and_bad_display(self):
         plan = ld.DisplayPlan('headless', '', '--headless')
         with Printed(), patch('libby_download.choose_display', return_value=plan), \
                 patch('libby_download.apply_display_plan', return_value=MagicMock()), \
@@ -534,14 +534,14 @@ class TestScreenFlagsInTheCli(unittest.TestCase):
                 ld.pause_browser_for_manual_borrow()
             self.assertEqual('cannot see it' in out.text(), warned)
 
-    def test_manual_mode_uses_the_chosen_plan(self):
+    def test_cli_mode_uses_the_chosen_plan(self):
         plan = ld.DisplayPlan('private', ':67', 'test')
         handle = MagicMock()
         with Printed(), patch.object(ld, 'config', {}), patch('libby_download.load_config', return_value=dict(CFG)), \
                 patch('libby_download.choose_display', return_value=plan) as choose, \
                 patch('libby_download.apply_display_plan', return_value=handle), \
                 patch('libby_download.sync_playwright', side_effect=RuntimeError('no browser here')):
-            code = ld.run_manual(TITLE, AUTHOR, list_only=True, private_display=True)
+            code = ld.run_cli(TITLE, AUTHOR, list_only=True, private_display=True)
         self.assertEqual(code, 4)
         choose.assert_called_once_with(None, True, False)
         handle.close.assert_called_once()
@@ -561,12 +561,15 @@ class TestLogsAndFolders(unittest.TestCase):
         self.assertEqual(ld.log_target_for_argv([]), ('libby_interactive.log', 'a'))
         self.assertEqual(ld.log_target_for_argv(['--audiobooks-root', '/x']), ('libby_interactive.log', 'a'))
         self.assertEqual(ld.log_target_for_argv(['--private-display']), ('libby_interactive.log', 'a'))
-        self.assertEqual(ld.log_target_for_argv(['--manual', 'T', '--list-only']), (ld.MANUAL_LOG_FILE, 'a'))
+        self.assertEqual(ld.log_target_for_argv(['--title', 'T', '--list-only']), (ld.CLI_LOG_FILE, 'a'))
+        self.assertEqual(ld.log_target_for_argv(['--title=T']), (ld.CLI_LOG_FILE, 'a'))
+        self.assertEqual(ld.CLI_LOG_FILE, 'libby_cli.log')
+        self.assertEqual(ld.log_target_for_argv(['--manual', 'T']), ('libby_interactive.log', 'a'))
         self.assertEqual(ld.log_target_for_argv(['--sync', '--recheck-days', '30']), ('libby_run.log', 'w'))
         self.assertIsNone(ld.log_target_for_argv(['--set-edition', 'T', '--media-id', '1']))
         self.assertIsNone(ld.log_target_for_argv(['--clear-edition=T']))
 
-    def test_the_menu_log_appends_and_leaves_libby_run_log_alone(self):
+    def test_the_interactive_mode_log_appends_and_leaves_libby_run_log_alone(self):
         with open('libby_run.log', 'w') as handle:
             handle.write('sync output\n')
         for round_number in (1, 2):
@@ -599,9 +602,9 @@ class TestLogsAndFolders(unittest.TestCase):
 
     def test_artifact_subdir_scopes_and_restores(self):
         self.assertEqual(ld.debug_screenshot_path('a.png'), os.path.join('debug', 'a.png'))
-        with ld.artifact_subdir('manual'):
-            self.assertEqual(ld.debug_screenshot_path('a.png'), os.path.join('debug', 'manual', 'a.png'))
-            self.assertEqual(ld.SNAPSHOT_DIR, os.path.join('snapshots', 'manual'))
+        with ld.artifact_subdir('cli'):
+            self.assertEqual(ld.debug_screenshot_path('a.png'), os.path.join('debug', 'cli', 'a.png'))
+            self.assertEqual(ld.SNAPSHOT_DIR, os.path.join('snapshots', 'cli'))
         self.assertEqual((ld.DEBUG_SCREENSHOT_DIR, ld.SNAPSHOT_DIR), ('debug', 'snapshots'))
         with self.assertRaises(RuntimeError):
             with ld.artifact_subdir('interactive'):
@@ -615,20 +618,20 @@ class TestLogsAndFolders(unittest.TestCase):
         page.screenshot.side_effect = lambda path, **kw: open(path, 'w').close()
         page.content.return_value = '<html>card 29999012345678</html>'
         page.frames = []
-        for name in ('manual', 'interactive'):
+        for name in ('cli', 'interactive'):
             with ld.artifact_subdir(name), patch('libby_download.page_shows_secret', return_value=False):
                 ld.save_debug_screenshot(page, '01_initial_load.png')
                 ld.save_snapshot(page, 'shelf')
-        for name in ('manual', 'interactive'):
+        for name in ('cli', 'interactive'):
             self.assertTrue(os.path.exists(os.path.join('debug', name, '01_initial_load.png')))
             snaps = os.listdir(os.path.join('snapshots', name))
             self.assertTrue(any(n.endswith('.png') for n in snaps) and any(n.endswith('.html') for n in snaps))
         self.assertFalse(os.path.exists(os.path.join('debug', '01_initial_load.png')))   # the loop's folder untouched
-        html = [n for n in os.listdir(os.path.join('snapshots', 'manual')) if n.endswith('.html')][0]
-        with open(os.path.join('snapshots', 'manual', html)) as handle:
+        html = [n for n in os.listdir(os.path.join('snapshots', 'cli')) if n.endswith('.html')][0]
+        with open(os.path.join('snapshots', 'cli', html)) as handle:
             self.assertNotIn('29999012345678', handle.read())
 
-    def test_manual_mode_scopes_its_screenshots_and_restores_them(self):
+    def test_cli_mode_scopes_its_screenshots_and_restores_them(self):
         seen = {}
 
         def factory():
@@ -636,8 +639,8 @@ class TestLogsAndFolders(unittest.TestCase):
             raise RuntimeError('stop here')
 
         with Printed(), patch.object(ld, 'config', {}), patch('libby_download.load_config', return_value=dict(CFG)):
-            self.assertEqual(ld.run_manual(TITLE, AUTHOR, browser_factory=factory), 4)
-        self.assertEqual(seen['debug'], os.path.join('debug', 'manual'))
+            self.assertEqual(ld.run_cli(TITLE, AUTHOR, browser_factory=factory), 4)
+        self.assertEqual(seen['debug'], os.path.join('debug', 'cli'))
         self.assertEqual(ld.DEBUG_SCREENSHOT_DIR, 'debug')
 
 

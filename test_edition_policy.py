@@ -1,4 +1,4 @@
-"""Automatic edition policy, cancel-hold helper, and manual mode. Browser steps are faked."""
+"""Automatic edition policy, cancel-hold helper, and CLI mode. Browser steps are faked."""
 import io
 import json
 import os
@@ -14,7 +14,7 @@ test_support.isolate_claims()
 import libby_sync
 from libby_sync import (
     _sync_one_book, book_sync_key, decide_sync_action, empty_sync_state, load_sync_state,
-    record_manual_download, save_sync_state, tracked_edition_ids,
+    record_cli_download, save_sync_state, tracked_edition_ids,
 )
 
 TITLE, AUTHOR = 'The Unwanteds', 'Lisa McMann'
@@ -529,18 +529,18 @@ class TestReturnByEdition(unittest.TestCase):
         self.assertEqual(ld._matching_shelf_rows(no_ids, TITLE, AUTHOR, B), no_ids)
 
 
-class TestManualRecordMerge(unittest.TestCase):
-    def test_manual_completion_survives_a_running_pass_save(self):
+class TestCliRecordMerge(unittest.TestCase):
+    def test_cli_completion_survives_a_running_pass_save(self):
         with tempfile.TemporaryDirectory() as folder:
             path = os.path.join(folder, 'state.json')
             save_sync_state(empty_sync_state(), path)
             pass_state = load_sync_state(path)          # the loop's in-memory copy
-            record_manual_download(TITLE, AUTHOR, {'path': '/books/x', 'parts': 7}, A, True,
+            record_cli_download(TITLE, AUTHOR, {'path': '/books/x', 'parts': 7}, A, True,
                                    state_path=path, now='2026-12-13T21:00:00Z')
             pass_state['completed']['dune|herbert'] = {'verified': True, 'updated_at': '2026-12-13T21:01:00Z'}
             save_sync_state(pass_state, path)
             data = read_json(path)
-            self.assertTrue(data['completed'][KEY]['manual'])
+            self.assertTrue(data['completed'][KEY]['cli'])
             self.assertEqual(data['completed'][KEY]['media_id'], A)
             self.assertEqual(data['editions'][KEY]['media_id'], A)
             self.assertIn('dune|herbert', data['completed'])
@@ -549,7 +549,7 @@ class TestManualRecordMerge(unittest.TestCase):
     def test_newer_pass_record_wins(self):
         with tempfile.TemporaryDirectory() as folder:
             path = os.path.join(folder, 'state.json')
-            record_manual_download(TITLE, AUTHOR, {}, A, False, state_path=path, now='2026-12-13T21:00:00Z')
+            record_cli_download(TITLE, AUTHOR, {}, A, False, state_path=path, now='2026-12-13T21:00:00Z')
             state = load_sync_state(path)
             state['completed'][KEY] = dict(state['completed'][KEY], returned=True, updated_at='2026-12-13T22:00:00Z')
             save_sync_state(state, path)
@@ -566,7 +566,7 @@ EDITIONS = [
 ]
 
 
-class TestManualHelpers(unittest.TestCase):
+class TestCliHelpers(unittest.TestCase):
     def test_format_line(self):
         line = ld.format_edition_line(1, EDITIONS[0])
         self.assertEqual(line, '1. The Unwanteds — Lisa McMann — audiobook — narrated by Simon Jones — '
@@ -629,7 +629,7 @@ class TestManualHelpers(unittest.TestCase):
         self.assertIn('543215', text)
 
 
-class TestRunManual(unittest.TestCase):
+class TestRunCli(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
@@ -639,7 +639,7 @@ class TestRunManual(unittest.TestCase):
     def factory(self):
         return MagicMock(), lambda: self.closed.append(True)
 
-    def run_manual(self, loans=(), **kwargs):
+    def run_cli(self, loans=(), **kwargs):
         with Printed() as out, patch.object(ld, 'config', {}), \
                 patch('libby_download.load_config', return_value=dict(CFG)), \
                 patch('libby_download.list_audiobook_editions', return_value=(list(EDITIONS), 'q')), \
@@ -648,11 +648,11 @@ class TestRunManual(unittest.TestCase):
                 patch('libby_download.return_audiobook_loan', return_value=True) as returned, \
                 patch('libby_sync.download_loan_for_sync', return_value={
                     'ok': True, 'path': '/tmp/books/x', 'parts': 7, 'title': TITLE, 'author': AUTHOR}) as download:
-            code = ld.run_manual(TITLE, AUTHOR, state_path=self.path, browser_factory=self.factory, **kwargs)
+            code = ld.run_cli(TITLE, AUTHOR, state_path=self.path, browser_factory=self.factory, **kwargs)
         return code, out, shelf, download, returned
 
     def test_list_only_lists_and_touches_nothing(self):
-        code, out, shelf, download, returned = self.run_manual(list_only=True)
+        code, out, shelf, download, returned = self.run_cli(list_only=True)
         self.assertEqual(code, 0)
         text = '\n'.join(out.lines)
         self.assertIn('OverDrive 534859', text)
@@ -665,7 +665,7 @@ class TestRunManual(unittest.TestCase):
 
     def test_refuses_an_edition_that_is_not_on_loan(self):
         loans = [{'title': TITLE, 'author': AUTHOR, 'title_id': A, 'index': 0}]
-        code, out, _s, download, returned = self.run_manual(loans=loans, pick=2)
+        code, out, _s, download, returned = self.run_cli(loans=loans, pick=2)
         self.assertEqual(code, 3)
         self.assertTrue(any('not on your loans shelf' in l and 'Nothing was borrowed' in l for l in out.lines))
         download.assert_not_called()
@@ -674,23 +674,23 @@ class TestRunManual(unittest.TestCase):
 
     def test_pick_downloads_returns_and_records(self):
         loans = [{'title': TITLE, 'author': AUTHOR, 'title_id': B, 'index': 0}]
-        code, out, _s, download, returned = self.run_manual(loans=loans, pick=2)
+        code, out, _s, download, returned = self.run_cli(loans=loans, pick=2)
         self.assertEqual(code, 0)
         self.assertEqual(download.call_args.kwargs['media_id'], B)
         self.assertEqual(returned.call_args.kwargs['media_id'], B)
         data = read_json(self.path)
         self.assertEqual(data['editions'][KEY]['media_id'], B)
-        self.assertEqual(data['editions'][KEY]['note'], 'manual pick')
-        self.assertTrue(data['completed'][KEY]['manual'])
-        self.assertTrue(any(l.startswith('[edition] manual choice') for l in out.lines))
+        self.assertEqual(data['editions'][KEY]['note'], 'CLI pick')
+        self.assertTrue(data['completed'][KEY]['cli'])
+        self.assertTrue(any(l.startswith('[edition] CLI choice') for l in out.lines))
 
     def test_media_id_and_prompt(self):
         loans = [{'title': TITLE, 'author': AUTHOR, 'title_id': A, 'index': 0}]
-        code, *_ = self.run_manual(loans=loans, media_id=A)
+        code, *_ = self.run_cli(loans=loans, media_id=A)
         self.assertEqual(code, 0)
-        code, *_ = self.run_manual(loans=loans, input_fn=lambda prompt: '1')
+        code, *_ = self.run_cli(loans=loans, input_fn=lambda prompt: '1')
         self.assertEqual(code, 0)
-        code, *_ = self.run_manual(loans=loans, media_id=C)
+        code, *_ = self.run_cli(loans=loans, media_id=C)
         self.assertEqual(code, 2)
 
     def test_unverified_download_keeps_the_loan(self):
@@ -702,25 +702,57 @@ class TestRunManual(unittest.TestCase):
                 patch('libby_download._loan_entries', return_value=loans), \
                 patch('libby_download.return_audiobook_loan') as returned, \
                 patch('libby_sync.download_loan_for_sync', return_value={'ok': False, 'detail': 'missing parts'}):
-            code = ld.run_manual(TITLE, AUTHOR, pick=1, state_path=self.path, browser_factory=self.factory)
+            code = ld.run_cli(TITLE, AUTHOR, pick=1, state_path=self.path, browser_factory=self.factory)
         self.assertEqual(code, 1)
         returned.assert_not_called()
         self.assertFalse(os.path.exists(self.path))
 
     def test_missing_config_does_nothing(self):
         with Printed(), patch.object(ld, 'config', {}), patch('libby_download.load_config', return_value={}):
-            self.assertEqual(ld.run_manual(TITLE, AUTHOR, browser_factory=self.factory), 2)
+            self.assertEqual(ld.run_cli(TITLE, AUTHOR, browser_factory=self.factory), 2)
         self.assertEqual(self.closed, [])
 
     def test_cli_flags(self):
-        with Printed(), patch('libby_download.run_manual', return_value=0) as run:
-            self.assertEqual(ld.main(['--manual', TITLE, '--author', AUTHOR, '--list-only']), 0)
+        with Printed(), patch('libby_download.run_cli', return_value=0) as run:
+            self.assertEqual(ld.main(['--title', TITLE, '--author', AUTHOR, '--list-only']), 0)
             self.assertTrue(run.call_args.kwargs['list_only'])
-            self.assertEqual(ld.main(['--manual', TITLE, '--pick', '1', '--media-id', A]), 2)
-            self.assertEqual(ld.main(['--manual', TITLE, '--sync']), 2)
-            ld.main(['--manual', TITLE, '--media-id', B, '--display', ':68'])
+            self.assertEqual(ld.main(['--title', TITLE, '--pick', '1', '--media-id', A]), 2)
+            self.assertEqual(ld.main(['--title', TITLE, '--sync']), 2)
+            ld.main(['--title', TITLE, '--media-id', B, '--display', ':68'])
             self.assertEqual(run.call_args.kwargs['media_id'], B)
             self.assertEqual(run.call_args.kwargs['display'], ':68')
+
+    def test_title_is_rejected_with_sync_list_goodreads_and_edition_commands(self):
+        combos = (['--sync'], ['--list-goodreads'], ['--set-edition', TITLE], ['--clear-edition', TITLE])
+        with Printed() as out, patch('libby_download.run_cli', return_value=0) as run, patch('libby_download.cmd_interactive', return_value=0) as menu:
+            for combo in combos:
+                self.assertEqual(ld.main(['--title', TITLE] + combo), 2, combo)
+                self.assertEqual(ld.main(combo + ['--title', TITLE]), 2, combo)
+            run.assert_not_called()
+            menu.assert_not_called()
+        self.assertTrue(any('--title cannot be combined' in l for l in out.lines))
+
+    def test_old_manual_flag_and_abbreviations_are_not_accepted(self):
+        for argv in (['--manual', TITLE], ['--tit', TITLE], ['--titl', TITLE], ['--title=' + TITLE, '--syn']):
+            with self.subTest(argv=argv), Printed(), patch('libby_download.run_cli', return_value=0) as run,                     patch('libby_download.cmd_interactive', return_value=0) as menu,                     patch('sys.stderr'):
+                with self.assertRaises(SystemExit) as caught:
+                    ld.main(argv)
+                self.assertEqual(caught.exception.code, 2)
+                run.assert_not_called()
+                menu.assert_not_called()
+
+    def test_cli_mode_flags_still_work_with_title(self):
+        with Printed(), patch('libby_download.run_cli', return_value=0) as run:
+            argv = ['--title', TITLE, '--author', AUTHOR, '--pick', '2', '--list-only',
+                    '--private-display', '--headless', '--display', ':68']
+            self.assertEqual(ld.main(argv), 0)
+            kw = run.call_args
+            self.assertEqual(kw.args[0], TITLE)
+            self.assertEqual((kw.kwargs['author'], kw.kwargs['pick'], kw.kwargs['list_only']), (AUTHOR, 2, True))
+            self.assertEqual((kw.kwargs['private_display'], kw.kwargs['headless'], kw.kwargs['display']),
+                             (True, True, ':68'))
+            self.assertEqual(ld.main(['--title', TITLE, '--media-id', B]), 0)
+            self.assertEqual(run.call_args.kwargs['media_id'], B)
 
 
 if __name__ == '__main__':
