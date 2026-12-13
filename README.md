@@ -186,27 +186,29 @@ Holds and borrows click Libby's own confirm button. That is the site finishing t
 
 Search opens `https://libbyapp.com/search/<library-key>/search/query-<text>/format-audiobook/page-1`. Before that, the OverDrive media API can say whether the audiobook is owned and available. Borrowing and holds still happen in Libby. Results are read from the search-route tile list after the page has settled. A matching tile is acted on in place: Borrow, Place Hold, or Notify Me. Notify Me, or no audiobook tile once the search has settled, counts as not carried.
 
-### Automatic and manual modes
+### Automatic mode
 
 `--sync` is automatic. When several audiobook editions match one title and author, a recorded edition or `LIBBY_EDITION_OVERRIDES` still pins one edition. Otherwise the edition policy applies: borrow the first edition that is available now, or else place a hold on every edition that fits in the hold reserve, and cancel the other holds once one is granted. The loan reserve still defers a borrow that would use the free loan slot. Each of these decisions is a log line starting with `[edition]`, with the title and the OverDrive id.
 
-`python libby_download.py` with no flags is the original shelf menu. It lists the audiobooks on your loans and downloads the one you pick.
+### Interactive mode
 
-Manual mode is for an edition you borrowed yourself. It never borrows or places a hold. It checks that your pick is already on loan, then downloads it, verifies it, and returns it.
+`python libby_download.py` with no flags is interactive mode. It lists the audiobooks on your loans and downloads the one you pick. It uses your real screen when one is reachable, and a private screen otherwise. `--display`, `--private-display`, and `--headless` force that choice. It appends to `libby_interactive.log`. It is safe to run while the sync loop is running: a per-book claim under `locks/` makes the loop skip a book interactive mode is handling.
+
+### CLI mode
+
+CLI mode is for an edition you borrowed yourself. It never borrows or places a hold. It checks that your pick is already on loan, then downloads it, verifies it, and returns it.
 
 ```bash
-python libby_download.py --manual "Title" --author "Author" --list-only
-python libby_download.py --manual "Title" --author "Author" --pick N
-python libby_download.py --manual "Title" --author "Author" --media-id ID
+python libby_download.py --title "Title" --author "Author" --list-only
+python libby_download.py --title "Title" --author "Author" --pick N
+python libby_download.py --title "Title" --author "Author" --media-id ID
 ```
 
-The menu and `--manual` use your real screen when one is reachable, and a private screen otherwise. `--display`, `--private-display`, and `--headless` force that choice. The menu appends to `libby_interactive.log`. `--manual` appends to `libby_manual.log`.
-
-Both are safe to run while the sync loop is running. A per-book claim under `locks/` makes the loop skip a book that a hands-on mode is handling.
+It uses your real screen when one is reachable, and a private screen otherwise. `--display`, `--private-display`, and `--headless` force that choice. It appends to `libby_cli.log`. It is safe to run while the sync loop is running: a per-book claim under `locks/` makes the loop skip a book CLI mode is handling.
 
 ### Choosing an edition
 
-When more than one audiobook matches, automatic mode uses the edition policy unless a pick is already recorded. Precedence is the book's own record in `libby_sync_state.json`, then `LIBBY_EDITION_OVERRIDES`, then that policy. A manual-mode download overrides an automatic pick by writing that record. Set or clear a record without signing in:
+When more than one audiobook matches, automatic mode uses the edition policy unless a pick is already recorded. Precedence is the book's own record in `libby_sync_state.json`, then `LIBBY_EDITION_OVERRIDES`, then that policy. A CLI mode download overrides an automatic pick by writing that record. Set or clear a record without signing in:
 
 ```bash
 python libby_download.py --set-edition "The Unwanteds" --author "Lisa McMann" --media-id 534859
