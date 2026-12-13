@@ -10,6 +10,10 @@ from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
 import libby_download
+import test_support
+
+test_support.isolate_claims()
+
 from libby_sync import (
     _sync_one_book,
     book_sync_key,

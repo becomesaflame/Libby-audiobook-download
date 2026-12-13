@@ -14,6 +14,10 @@ import requests
 
 import goodreads_shelf
 import libby_download as ld
+import test_support
+
+test_support.isolate_claims()
+
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 

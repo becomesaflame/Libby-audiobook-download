@@ -272,11 +272,37 @@ What it does:
 1. Signs in, searches Libby, and lists the matching audiobook editions with title, author, format, and (from OverDrive's catalog) narrator, publisher, and edition.
 2. Takes your pick: `--pick N`, `--media-id ID`, or a prompt.
 3. Checks that the chosen edition is on your **loans** shelf, by OverDrive id where the tiles show it. If it is not, it stops with a message. **Manual mode never borrows or places holds.**
-4. Downloads part by part with the normal engine, verifies the parts, returns the loan, records the book as completed in `libby_sync_state.json`, and stores the pick in the book's `editions` record. The file is written under the same lock as the sync loop, and the loop's own saves keep these records.
+4. Takes the book's claim (refusing if the sync loop is working on it), downloads part by part with the normal engine, verifies the parts, returns the loan, records the book as completed in `libby_sync_state.json`, and stores the pick in the book's `editions` record. The file is written under the same lock as the sync loop, and the loop's own saves keep these records.
 
-Use the Goodreads title and author so the record lands on the same key the sync uses. Exit codes: 0 done or listed, 1 download/verify/return problem (the loan is left as is), 2 bad input or config, 3 the edition is not on loan, 4 browser or sign-in failure.
+Use the Goodreads title and author so the record lands on the same key the sync uses. Screen flags: `--display X`, `--private-display`, `--headless` (see below; `--list-only` also opens a browser, so `--private-display` keeps a window off your desktop). Exit codes: 0 done or listed, 1 download/verify/return problem (the loan is left as is), 2 bad input or config, 3 the edition is not on loan, 4 browser or sign-in failure, 5 the sync loop or the menu is working on that book.
 
-It is safe to run while the sync loop is running: manual mode starts its own Chrome with a fresh browser context, on its own private Xvfb display (`--display`, default `:67`; the loop uses `:66`) or `--headless`, and writes its own log, `libby_manual.log`, instead of `libby_run.log`. The card number and PIN are masked in its output and log.
+It is safe to run while the sync loop is running; see *Hands-on modes while the loop runs* below for how.
+
+## The interactive menu
+
+`python libby_download.py` with no mode flag is the original menu: it lists the audiobooks on your Libby shelf and downloads the one you pick (it does not return the loan). If a hold is ready it can borrow it for you, and **M** leaves the browser open so you can borrow by hand in Libby.
+
+```bash
+python libby_download.py                    # real screen if there is one, else a private one
+python libby_download.py --display :0       # a specific screen
+python libby_download.py --private-display  # a private Xvfb, even on a desktop
+python libby_download.py --headless         # no screen
+```
+
+Option **M** needs a screen you can see. On a private or headless screen the menu warns you at start and again when you pick M; rerun with `--display :N` on a desktop for that.
+
+## Hands-on modes while the loop runs
+
+The interactive menu and `--manual` can run at the same time as `--sync` (the automatic loop). Run them from the same folder as the loop (they share `./locks`, `libby_config.json`, and the state file). Four things keep them apart:
+
+1. **A claim per book.** Before a hands-on mode downloads a loan it writes a claim file under `locks/` holding its pid, owner, start time, the book's key (the same `title|author-last-name` key as the state file), the title and author as the shelf shows them, and the OverDrive id. It removes the claim when it finishes or exits.
+   * The sync pass takes the same claim for each book it works on, and **skips any book with a live claim**: no download, no return, no hold, no edition change, no cancelled hold, no returned extra loans. It logs `[claim] skipping '<title>': manual mode (pid N, since ...) is working on '<title>'` and carries on with the next book. It also compares the shelf's own titles and OverDrive ids with the claims, so a book Goodreads names differently is still skipped.
+   * A hands-on mode that finds the loop (or the other hands-on mode) on that book refuses with a clear message and does nothing (`--manual` exits with code 5).
+   * A claim whose process is gone is ignored and cleaned up, and so is one older than 24 hours. Title matching is loose on purpose (a title that contains the other, with the same author), so it errs on the side of leaving a book alone.
+   * Not covered: borrowing a hold by hand in the menu happens before the claim, which is taken when you pick the book to download.
+2. **A screen of its own.** Hands-on modes use your real screen when one exists (`DISPLAY` or `WAYLAND_DISPLAY` is set and reachable). With no reachable screen they start a private Xvfb on the first free display from `:67`. They never use `:66` (the loop's display), even if `DISPLAY` points at it. `--display X`, `--private-display`, and `--headless` force a choice (one at a time). Automatic mode keeps its own private display and rejects these flags.
+3. **Their own logs.** `--sync` run directly writes `libby_run.log` (rewritten each run). `--manual` appends to `libby_manual.log` and the menu appends to `libby_interactive.log`. Both mask the card number and PIN.
+4. **Their own screenshots.** Diagnostic screenshots and page snapshots go to `debug/manual` and `snapshots/manual` for `--manual`, and `debug/interactive` and `snapshots/interactive` for the menu, never over the loop's `debug/` and `snapshots/`.
 
 ## Audiobooks root
 

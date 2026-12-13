@@ -10,6 +10,10 @@ import unittest.mock
 from unittest.mock import patch
 
 import libby_download as ld
+import test_support
+
+test_support.isolate_claims()
+
 import libby_sync
 from libby_sync import _sync_one_book, book_sync_key, sync_goodreads_to_libby
 

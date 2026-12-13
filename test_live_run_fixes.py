@@ -7,6 +7,10 @@ import unittest
 from unittest.mock import patch
 
 import libby_download
+import test_support
+
+test_support.isolate_claims()
+
 import libby_sync
 from libby_download import (
     build_libby_search_url,

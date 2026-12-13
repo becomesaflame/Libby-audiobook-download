@@ -626,11 +626,54 @@ def _finish_verified_download(page, state, key, download, title, author, summary
         )
 
 
+def _skip_claimed_book(title, author, summary, busy):
+    """Log and count a book left alone because a hands-on mode is working on it."""
+    ld.claim_log(
+        f"skipping '{title}'" + (f" by {author}" if author else '')
+        + f": {busy}. No download, return, hold, or edition change this pass."
+    )
+    summary['claimed'] = summary.get('claimed', 0) + 1
+
+
 def _sync_one_book(page, title, author, state, state_path, summary,
                    recheck_days=DEFAULT_RECHECK_DAYS, now=None):
+    """Handle one Goodreads title. Takes the book's claim first.
+
+    A book that manual mode or the interactive menu is downloading is skipped
+    entirely, and while this pass works on a book those modes refuse it.
+    """
+    try:
+        claim = ld.acquire_book_claim('sync', title, author)
+    except ld.BookClaimBusy as busy:
+        _skip_claimed_book(title, author, summary, busy)
+        return
+    try:
+        _sync_one_book_claimed(page, title, author, state, state_path, summary,
+                               recheck_days=recheck_days, now=now, claim=claim)
+    finally:
+        claim.release()
+
+
+def _sync_one_book_claimed(page, title, author, state, state_path, summary,
+                           recheck_days=DEFAULT_RECHECK_DAYS, now=None, claim=None):
     if not navigate_to_shelf(page):
         raise RuntimeError('could not open the Libby shelf')
     key = book_sync_key(title, author)
+    loans = _loan_entries(page)
+    holds = _collect_hold_entries(page)
+    if claim is not None:
+        # The shelf may call the book by another title than Goodreads does. Compare the
+        # shelf tiles' titles and OverDrive ids with what the other modes claimed, then
+        # publish them on this claim so the other modes see them too.
+        shelf_rows = matching_entries(loans, title, author) + matching_entries(holds, title, author)
+        names = [{'title': r.get('title') or '', 'author': r.get('author') or ''} for r in shelf_rows]
+        ids = [str(r.get('title_id')) for r in shelf_rows if r.get('title_id')]
+        try:
+            claim.check_others(title, author, ids, names)
+        except ld.BookClaimBusy as busy:
+            _skip_claimed_book(title, author, summary, busy)
+            return
+        claim.update(names, ids)
     done = (state.get('completed') or {}).get(key)
     if done and done.get('verified') and not completed_download_still_present(done):
         print(f"  Recorded files for '{title}' are gone. The title will be processed again.")
@@ -638,8 +681,6 @@ def _sync_one_book(page, title, author, state, state_path, summary,
         done['verified'] = False
         done['returned'] = False
         state.setdefault('completed', {})[key] = done
-    loans = _loan_entries(page)
-    holds = _collect_hold_entries(page)
     action, key, payload = decide_sync_action(
         title, author, loans, holds, state, recheck_days=recheck_days, now=now,
     )
@@ -1217,6 +1258,7 @@ def sync_goodreads_to_libby(page, state_path=None, recheck_days=DEFAULT_RECHECK_
         'returned': 0,
         'not_owned': 0,
         'deferred': 0,
+        'claimed': 0,
         'failed': 0,
     }
     aborted = False

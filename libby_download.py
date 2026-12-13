@@ -1,3 +1,6 @@
+import atexit
+import contextlib
+import fcntl
 import os
 import re
 import sys
@@ -1145,6 +1148,9 @@ def hold_status_from_tile(tile):
 
 def pause_browser_for_manual_borrow():
     """Leave Playwright open so the user can tap Borrow in the Libby UI."""
+    if not _SCREEN_VISIBLE:
+        print("\nWarning: this browser is on a private or headless screen, so you cannot see it. "
+              "Rerun with --display :N on a desktop to borrow by hand.")
     print("\nBrowser left open — tap 'Borrow' on the Libby shelf (or in title details).")
     print("After borrowing, re-run this script once the tile shows 'Open Audiobook'.")
     try:
@@ -5111,11 +5117,13 @@ def sign_in_to_libby(page, sync=False):
     return True
 
 
-def run(sync=False, audiobooks_root=None, recheck_days=30, limit=None):
+def run(sync=False, audiobooks_root=None, recheck_days=30, limit=None, headless=False, extra_launch_args=()):
     """Main function to execute the automation script.
 
     sync=True polls Goodreads and does not prompt. The interactive shelf
-    menu runs when sync is false. audiobooks_root overrides the output folder
+    menu runs when sync is false (headless and extra_launch_args are its screen
+    choices; see choose_display). The menu takes a per-book claim while it
+    downloads, and skips a book the sync loop is working on. audiobooks_root overrides the output folder
     for this process (see resolve_audiobooks_root). recheck_days is how long
     to wait before searching again for a title the library does not carry.
     """
@@ -5138,14 +5146,14 @@ def run(sync=False, audiobooks_root=None, recheck_days=30, limit=None):
         print(f"Created download directory: {download_dir}")
 
     # Playwright Browser Settings - now uses HEADLESS_MODE from config
-    HEADLESS_MODE = False # Keep this as False for debugging, can be moved to config later if desired
+    HEADLESS_MODE = bool(headless) # False shows Chrome on the chosen screen
 
     # Initialize Playwright with the stealth plugin
     with Stealth().use_sync(sync_playwright()) as p:
         browser = None # Initialize browser to None for proper cleanup in finally block
         launch_args = {
             "headless": HEADLESS_MODE,
-            "args": ["--no-sandbox", "--disable-setuid-sandbox"],
+            "args": ["--no-sandbox", "--disable-setuid-sandbox"] + list(extra_launch_args or ()),
             "channel": "chrome" # Explicitly request the branded Chrome channel
         }
 
@@ -5197,6 +5205,7 @@ def run(sync=False, audiobooks_root=None, recheck_days=30, limit=None):
 
             base_download_dir = config['DOWNLOAD_DIRECTORY']
             downloaded_this_session = []
+            menu_claim = None
 
             while True:
                 # --- Prompt user for audiobook selection on the shelf ---
@@ -5402,6 +5411,22 @@ def run(sync=False, audiobooks_root=None, recheck_days=30, limit=None):
                                     )
                                     selected_tile = audiobook_loan_tiles(page).nth(tile_indices[choice_index])
     
+                    menu_ids = []
+                    if selected_tile is not None:
+                        try:
+                            menu_ids = [extract_title_id_from_tile(selected_tile)]
+                        except Exception:
+                            menu_ids = []
+                    menu_claim, busy_message = claim_book_for_hands_on(
+                        'interactive', selected_title, selected_author, media_ids=menu_ids,
+                    )
+                    if menu_claim is None:
+                        print(busy_message)
+                        downloaded_this_session.append(selected_title)
+                        navigate_to_shelf(page, base_download_dir)
+                        continue
+                    claim_log(f"interactive menu claimed '{selected_title}'.")
+
                     if opened_from_borrow_success:
                         title_metadata = {
                             'title': selected_title,
@@ -5477,6 +5502,9 @@ def run(sync=False, audiobooks_root=None, recheck_days=30, limit=None):
                     page, book_download_dir, title_metadata, selected_title, selected_author,
                 )
                 downloaded_this_session.append(title_display)
+                if menu_claim is not None:
+                    menu_claim.release()
+                    menu_claim = None
                 reset_download_state()
                 config['DOWNLOAD_DIRECTORY'] = base_download_dir
 
@@ -5490,6 +5518,8 @@ def run(sync=False, audiobooks_root=None, recheck_days=30, limit=None):
         except Exception as e:
             print(f"An unexpected error occurred: {e}")
         finally:
+            if menu_claim is not None:
+                menu_claim.release()
             if browser:
                 print("Closing browser...")
                 browser.close()
@@ -5514,9 +5544,525 @@ def _read_config_file_quiet():
     return data
 
 
+# --- Hands-on safety: per-book claims, display choice, logs, artifact folders ---
+# The sync loop and the two hands-on modes (the no-flag menu and --manual) can
+# run at the same time. They never work on the same book at once: each takes a
+# claim file under ./locks for the book it is working on.
+CLAIMS_DIR = 'locks'
+CLAIM_MAX_AGE_S = 24 * 3600  # a claim older than this is ignored even if its pid is alive (pid reuse)
+CLAIM_BUSY_EXIT = 5
+CLAIM_LOG_PREFIX = '[claim]'
+
+
+def claim_log(message):
+    print(f"{CLAIM_LOG_PREFIX} {message}")
+
+
+class BookClaimBusy(Exception):
+    """Another live process holds a claim that overlaps this book."""
+
+    def __init__(self, holder):
+        self.holder = holder or {}
+        super().__init__(describe_claim_holder(self.holder))
+
+
+def describe_claim_holder(holder):
+    owner = {'sync': 'the sync loop', 'manual': 'manual mode', 'interactive': 'the interactive menu'}.get(
+        holder.get('owner'), holder.get('owner') or 'another process')
+    names = holder.get('names') or []
+    book = (names[0].get('title') if names else '') or holder.get('key') or 'this book'
+    started = holder.get('started') or 'unknown time'
+    return f"{owner} (pid {holder.get('pid')}, since {started}) is working on '{book}'"
+
+
+def _claim_book_key(title, author=''):
+    """Same key as libby_sync.book_sync_key (title words, then the author's last name)."""
+    title_key = re.sub(r'[^a-z0-9]+', ' ', normalize_text(title).lower()).strip()
+    return f"{title_key}|{author_last_name(author) if author else ''}"
+
+
+def _pid_alive(pid):
+    try:
+        os.kill(int(pid), 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except (OverflowError, ValueError, TypeError, OSError):
+        return False
+    return True
+
+
+@contextlib.contextmanager
+def _claims_lock(directory):
+    os.makedirs(directory, exist_ok=True)
+    handle = open(os.path.join(directory, '.lock'), 'w')
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_UN)
+        finally:
+            handle.close()
+
+
+def _claim_is_stale(data, now=None):
+    if not _pid_alive(data.get('pid')):
+        return True
+    started = data.get('started_ts')
+    if isinstance(started, (int, float)):
+        return ((now if now is not None else time.time()) - started) > CLAIM_MAX_AGE_S
+    return False
+
+
+def live_claims(directory=None, now=None):
+    """[(path, data)] for every live claim. Stale or unreadable claim files are removed."""
+    directory = directory or CLAIMS_DIR
+    found = []
+    try:
+        names = sorted(os.listdir(directory))
+    except OSError:
+        return found
+    for name in names:
+        if not name.endswith('.claim'):
+            continue
+        path = os.path.join(directory, name)
+        try:
+            with open(path, 'r') as handle:
+                data = json.load(handle)
+            if not isinstance(data, dict):
+                raise ValueError('not an object')
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError):
+            data = None
+        if data is None or _claim_is_stale(data, now):
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+            continue
+        found.append((path, data))
+    return found
+
+
+def _authors_agree(left, right):
+    return bool(left) and bool(right) and (author_matches(left, right) or author_matches(right, left))
+
+
+def _claim_names(data):
+    names = [n for n in (data.get('names') or []) if isinstance(n, dict) and n.get('title')]
+    return names
+
+
+def claims_overlap(left, right):
+    """True when two claims could be about the same book.
+
+    Same book key, a shared OverDrive id, or a title that matches (equal, or
+    one contains the other) with an author that agrees. When either side has
+    no author, only an equal title counts. The loose match errs on the side of
+    leaving a book alone.
+    """
+    if set(left.get('keys') or []) & set(right.get('keys') or []):
+        return True
+    if {str(m) for m in left.get('media_ids') or [] if m} & {str(m) for m in right.get('media_ids') or [] if m}:
+        return True
+    for a in _claim_names(left):
+        for b in _claim_names(right):
+            if titles_equivalent(a['title'], b['title']) and (
+                    not (a.get('author') and b.get('author')) or _authors_agree(a['author'], b['author'])):
+                return True
+            if (title_matches(a['title'], b['title']) and _authors_agree(a.get('author'), b.get('author'))):
+                return True
+    return False
+
+
+def _build_claim(owner, title, author='', media_ids=(), names=()):
+    all_names = [{'title': title, 'author': author or ''}]
+    all_names += [{'title': n.get('title') or '', 'author': n.get('author') or ''} for n in names if n.get('title')]
+    keys = []
+    for n in all_names:
+        key = _claim_book_key(n['title'], n['author'])
+        if key not in keys:
+            keys.append(key)
+    now = time.time()
+    return {
+        'owner': owner,
+        'pid': os.getpid(),
+        'started': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(now)),
+        'started_ts': now,
+        'key': keys[0],
+        'keys': keys,
+        'names': all_names,
+        'media_ids': [str(m) for m in media_ids if m],
+    }
+
+
+class BookClaim:
+    """A per-book claim file. release() removes it; also a context manager."""
+
+    def __init__(self, path, data, directory):
+        self.path = path
+        self.data = data
+        self.directory = directory
+        self.released = False
+        atexit.register(self.release)
+
+    def check_others(self, title='', author='', media_ids=(), names=()):
+        """Raise BookClaimBusy when another live claim overlaps these names or ids."""
+        probe = _build_claim('probe', title or (names[0]['title'] if names else ''), author, media_ids, names)
+        with _claims_lock(self.directory):
+            for path, other in live_claims(self.directory):
+                if path != self.path and claims_overlap(probe, other):
+                    raise BookClaimBusy(other)
+
+    def update(self, names=(), media_ids=()):
+        """Add shelf titles and OverDrive ids to this claim so the other modes see them."""
+        fresh = _build_claim(self.data['owner'], self.data['names'][0]['title'],
+                             self.data['names'][0].get('author', ''),
+                             list(self.data.get('media_ids') or []) + list(media_ids), names)
+        merged_names = list(self.data['names'])
+        for n in fresh['names'][1:]:
+            if n not in merged_names:
+                merged_names.append(n)
+        self.data.update({'names': merged_names, 'keys': sorted(set(self.data.get('keys') or []) | set(fresh['keys'])),
+                          'media_ids': fresh['media_ids']})
+        with _claims_lock(self.directory):
+            if not self.released:
+                _write_claim(self.path, self.data)
+
+    def release(self):
+        if self.released:
+            return
+        self.released = True
+        try:
+            os.remove(self.path)
+        except OSError:
+            pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.release()
+
+
+def _write_claim(path, data):
+    temporary = f'{path}.{os.getpid()}.tmp'
+    with open(temporary, 'w') as handle:
+        json.dump(data, handle)
+    os.replace(temporary, path)
+
+
+def acquire_book_claim(owner, title, author='', media_ids=(), names=()):
+    """Take the claim for one book, or raise BookClaimBusy.
+
+    owner is 'sync', 'manual', or 'interactive'. The overlap check and the
+    file write happen under one lock, so two processes cannot both win.
+    """
+    directory = CLAIMS_DIR
+    claim = _build_claim(owner, title, author, media_ids, names)
+    with _claims_lock(directory):
+        for _path, other in live_claims(directory):
+            if claims_overlap(claim, other):
+                raise BookClaimBusy(other)
+        slug = re.sub(r'[^a-z0-9]+', '-', claim['key']).strip('-')[:60] or 'book'
+        path = os.path.join(directory, f"{owner}-{os.getpid()}-{slug}.claim")
+        _write_claim(path, claim)
+    return BookClaim(path, claim, directory)
+
+
+def claim_book_for_hands_on(owner, title, author='', media_ids=(), names=()):
+    """(claim, None) or (None, message). The message tells the user why the book is busy."""
+    try:
+        return acquire_book_claim(owner, title, author, media_ids, names), None
+    except BookClaimBusy as busy:
+        return None, (
+            f"Not touching '{title}': {busy}. Wait until it finishes, then run this again. "
+            "Nothing was downloaded, returned, or changed."
+        )
+
+
+# --- Which screen a hands-on mode uses ---
+LOOP_DISPLAY = ':66'  # the sync loop's private Xvfb (run_live.sh). Hands-on modes never use it.
+PRIVATE_DISPLAY_RANGE = range(67, 100)
+
+
+def _display_number(display):
+    """The local X display number in ':6' / ':6.0', or None for anything else."""
+    match = re.fullmatch(r':(\d+)(?:\.\d+)?', str(display or '').strip())
+    return int(match.group(1)) if match else None
+
+
+def _same_display(left, right):
+    a, b = _display_number(left), _display_number(right)
+    return a is not None and a == b
+
+
+def is_loop_display(display, environ=None):
+    environ = os.environ if environ is None else environ
+    return _same_display(display, LOOP_DISPLAY) or _same_display(display, environ.get('LIBBY_LOOP_DISPLAY'))
+
+
+def _socket_reachable(path, timeout=1.0):
+    import socket
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.settimeout(timeout)
+    try:
+        sock.connect(path)
+        return True
+    except OSError:
+        return False
+    finally:
+        sock.close()
+
+
+def x_display_reachable(display):
+    """True when a local X server answers on this display's socket."""
+    number = _display_number(display)
+    return number is not None and _socket_reachable(f'/tmp/.X11-unix/X{number}')
+
+
+def wayland_reachable(environ=None):
+    environ = os.environ if environ is None else environ
+    name = environ.get('WAYLAND_DISPLAY') or ''
+    if not name:
+        return False
+    path = name if os.path.isabs(name) else os.path.join(environ.get('XDG_RUNTIME_DIR') or '', name)
+    return bool(environ.get('XDG_RUNTIME_DIR') or os.path.isabs(name)) and _socket_reachable(path)
+
+
+def free_private_display(exists=os.path.exists):
+    """The first free X display number from :67 up (never :66)."""
+    for number in PRIVATE_DISPLAY_RANGE:
+        if not exists(f'/tmp/.X11-unix/X{number}') and not exists(f'/tmp/.X{number}-lock'):
+            return f':{number}'
+    raise RuntimeError('No free private X display between :67 and :99.')
+
+
+class DisplayPlan:
+    """Which screen a hands-on mode uses. visible is False for private and headless."""
+
+    def __init__(self, kind, display='', reason='', wayland=False):
+        self.kind = kind  # 'real', 'private', or 'headless'
+        self.display = display
+        self.reason = reason
+        self.wayland = wayland
+
+    @property
+    def headless(self):
+        return self.kind == 'headless'
+
+    @property
+    def visible(self):
+        return self.kind == 'real'
+
+    @property
+    def launch_args(self):
+        return ['--ozone-platform-hint=auto'] if self.wayland else []
+
+    def describe(self):
+        if self.kind == 'headless':
+            return f"Browser: headless ({self.reason})."
+        if self.kind == 'private':
+            return f"Browser screen: private Xvfb {self.display} ({self.reason}). You will not see the window."
+        if self.wayland:
+            return f"Browser screen: your Wayland desktop ({self.reason})."
+        return f"Browser screen: {self.display} ({self.reason})."
+
+
+def choose_display(display=None, private=False, headless=False, environ=None,
+                   x_reachable=None, wl_reachable=None, free=None):
+    """Pick the screen for --manual or the interactive menu.
+
+    Flags force a choice (only one at a time): --display X uses that screen,
+    --private-display starts a private Xvfb, --headless uses no screen.
+    Otherwise a real screen is used when DISPLAY (or WAYLAND_DISPLAY) is set
+    and reachable, and a private Xvfb when there is none. The loop's display
+    is never used. Raises ValueError for a bad combination or display.
+    """
+    environ = os.environ if environ is None else environ
+    x_reachable = x_reachable or x_display_reachable
+    wl_reachable = wl_reachable or (lambda: wayland_reachable(environ))
+    free = free or free_private_display
+    if sum(bool(flag) for flag in (display, private, headless)) > 1:
+        raise ValueError('Use only one of --display, --private-display, and --headless.')
+    if headless:
+        return DisplayPlan('headless', reason='--headless')
+    if display:
+        if _display_number(display) is None:
+            raise ValueError(f'{display!r} is not an X display like :0 or :6.')
+        if is_loop_display(display, environ):
+            raise ValueError(f"{display} is the sync loop's display. Pick another, or use --private-display.")
+        if not x_reachable(display):
+            raise ValueError(f'X display {display} is not reachable.')
+        return DisplayPlan('real', display, reason='--display')
+    if private:
+        return DisplayPlan('private', free(), reason='--private-display')
+    shown = environ.get('DISPLAY') or ''
+    if shown:
+        if is_loop_display(shown, environ):
+            loop_note = f"DISPLAY={shown} is the sync loop's screen"
+        elif x_reachable(shown):
+            return DisplayPlan('real', shown, reason=f'DISPLAY={shown}')
+        else:
+            loop_note = f'DISPLAY={shown} is not reachable'
+    else:
+        loop_note = 'no DISPLAY'
+    if wl_reachable():
+        return DisplayPlan('real', environ.get('WAYLAND_DISPLAY') or '', reason='WAYLAND_DISPLAY', wayland=True)
+    return DisplayPlan('private', free(), reason=f'{loop_note}, so a private screen is used')
+
+
+class DisplayHandle:
+    def __init__(self, plan, process=None, previous=None):
+        self.plan = plan
+        self.process = process
+        self._previous = previous
+
+    def close(self):
+        if self.process is not None:
+            try:
+                self.process.terminate()
+                self.process.wait(timeout=5)
+            except Exception:
+                pass
+            self.process = None
+        if self._previous is not None:
+            if self._previous[1] is None:
+                os.environ.pop('DISPLAY', None)
+            else:
+                os.environ['DISPLAY'] = self._previous[1]
+            self._previous = None
+
+
+def start_private_display(display):
+    """Start a new Xvfb on display. Refuses the loop's display and any display already in use."""
+    import subprocess
+    number = _display_number(display)
+    if number is None:
+        raise ValueError(f'{display!r} is not an X display like :67')
+    if is_loop_display(display):
+        raise ValueError(f"{display} is the sync loop's display.")
+    if os.path.exists(f'/tmp/.X11-unix/X{number}') or os.path.exists(f'/tmp/.X{number}-lock'):
+        raise ValueError(f'X display {display} is already in use.')
+    proc = subprocess.Popen(
+        ['Xvfb', f':{number}', '-screen', '0', '1920x1200x24', '-nolisten', 'tcp'],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    for _ in range(40):
+        if os.path.exists(f'/tmp/.X11-unix/X{number}'):
+            return proc
+        if proc.poll() is not None:
+            break
+        time.sleep(0.25)
+    try:
+        proc.terminate()
+    except Exception:
+        pass
+    raise RuntimeError(f'Xvfb did not start on {display}.')
+
+
+def apply_display_plan(plan):
+    """Make the plan true for this process (set DISPLAY, start Xvfb). Returns a DisplayHandle."""
+    previous = ('DISPLAY', os.environ.get('DISPLAY'))
+    process = None
+    if plan.kind == 'private':
+        process = start_private_display(plan.display)
+        os.environ['DISPLAY'] = plan.display
+    elif plan.kind == 'real' and not plan.wayland:
+        os.environ['DISPLAY'] = plan.display
+    return DisplayHandle(plan, process, previous)
+
+
+_SCREEN_VISIBLE = True
+
+
+def set_screen_visible(visible):
+    global _SCREEN_VISIBLE
+    _SCREEN_VISIBLE = bool(visible)
+
+
+# --- Diagnostic folders and logs for the hands-on modes ---
+INTERACTIVE_LOG_FILE = 'libby_interactive.log'
+
+
+@contextlib.contextmanager
+def artifact_subdir(name):
+    """Send debug screenshots and snapshots to debug/<name> and snapshots/<name> for a while.
+
+    The sync loop keeps writing to ./debug and ./snapshots.
+    """
+    global DEBUG_SCREENSHOT_DIR, SNAPSHOT_DIR
+    previous = (DEBUG_SCREENSHOT_DIR, SNAPSHOT_DIR)
+    DEBUG_SCREENSHOT_DIR = os.path.join(previous[0], name)
+    SNAPSHOT_DIR = os.path.join(previous[1], name)
+    try:
+        yield
+    finally:
+        DEBUG_SCREENSHOT_DIR, SNAPSHOT_DIR = previous
+
+
+def log_target_for_argv(argv):
+    """(path, mode) of the log a command line writes, or None for no log.
+
+    --sync keeps libby_run.log (rewritten each run). The edition commands only
+    edit the state file. --manual and the interactive menu each append to
+    their own log, so neither truncates libby_run.log.
+    """
+    flags = {a.split('=')[0] for a in argv}
+    if flags & {'--set-edition', '--clear-edition'}:
+        return None
+    if '--manual' in flags:
+        return MANUAL_LOG_FILE, 'a'
+    if '--sync' in flags:
+        return RUN_LOG_FILE, 'w'
+    return INTERACTIVE_LOG_FILE, 'a'
+
+
+def run_with_log(log_path, mode, entry):
+    """Run entry() with stdout and stderr copied to log_path, card and PIN masked."""
+    global _log_file
+    with open(log_path, mode) as log:
+        _log_file = masked_stream(log)
+        sys.stdout = masked_stream(_Tee(sys.__stdout__, log))
+        sys.stderr = masked_stream(_Tee(sys.__stderr__, log))
+        code = 1
+        try:
+            code = entry()
+        finally:
+            sys.stdout = sys.__stdout__
+            sys.stderr = sys.__stderr__
+            _log_file = None
+    return code
+
+
+def cmd_menu(args):
+    """The original interactive menu, on the screen choose_display picks."""
+    try:
+        plan = choose_display(args.display, args.private_display, args.headless)
+        handle = apply_display_plan(plan)
+    except (ValueError, RuntimeError) as exc:
+        print(exc)
+        return 2
+    print(plan.describe())
+    if not plan.visible:
+        print("Warning: option M (leave the browser open so you can borrow by hand) will not be visible "
+              "on this screen. Use --display :N on a desktop, or run where a screen exists.")
+    set_screen_visible(plan.visible)
+    try:
+        with artifact_subdir('interactive'):
+            run(audiobooks_root=args.audiobooks_root, headless=plan.headless,
+                extra_launch_args=plan.launch_args)
+    finally:
+        set_screen_visible(True)
+        handle.close()
+    return 0
+
+
 # --- Manual mode: the user borrowed the book in Libby and picks the edition ---
 MANUAL_LOG_FILE = 'libby_manual.log'
-MANUAL_DEFAULT_DISPLAY = ':67'  # the live loop uses :66
 
 
 def parse_edition_details(item):
@@ -5668,25 +6214,6 @@ def manual_config_problems(cfg):
     return problems
 
 
-def start_private_display(display):
-    """Start Xvfb on display unless an X server already owns it. Returns the process or None."""
-    import subprocess
-    number = str(display or '').lstrip(':').split('.')[0]
-    if not number.isdigit():
-        raise ValueError(f'{display!r} is not an X display like :67')
-    if os.path.exists(f'/tmp/.X11-unix/X{number}'):
-        return None
-    proc = subprocess.Popen(
-        ['Xvfb', f':{number}', '-screen', '0', '1920x1200x24', '-nolisten', 'tcp'],
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-    )
-    for _ in range(40):
-        if os.path.exists(f'/tmp/.X11-unix/X{number}'):
-            break
-        time.sleep(0.25)
-    return proc
-
-
 class _SecretMaskStream:
     """Stream wrapper that hides the card number and the PIN in everything written."""
 
@@ -5719,14 +6246,18 @@ def masked_stream(stream):
 
 
 def run_manual(title, author='', pick=None, media_id=None, list_only=False, audiobooks_root=None,
-               headless=False, display=None, state_path=None, input_fn=input, browser_factory=None):
+               headless=False, display=None, private_display=False, state_path=None, input_fn=input,
+               browser_factory=None):
     """Manual mode. Returns an exit code.
 
     0 done (or listed), 1 download/verify/return problem (loan left as is),
     2 bad input or config, 3 the chosen edition is not on the loans shelf,
-    4 the browser or sign-in failed. Never borrows or places a hold.
+    4 the browser or sign-in failed, 5 the sync loop (or another hands-on
+    mode) is working on this book. Never borrows or places a hold.
 
-    browser_factory (tests) returns (page, close_fn) for a signed-in page.
+    The screen follows choose_display: a real desktop when there is one,
+    else a private Xvfb. Debug screenshots go to debug/manual and
+    snapshots/manual. browser_factory (tests) returns (page, close_fn).
     """
     global config
     config = load_config(interactive=False, cli_audiobooks_root=audiobooks_root)
@@ -5739,27 +6270,24 @@ def run_manual(title, author='', pick=None, media_id=None, list_only=False, audi
     print(f"Manual mode for '{title}'" + (f" by {author}" if author else '')
           + (" (list only)." if list_only else '.'))
 
-    xvfb = None
+    handle = None
     close_fn = lambda: None
+    plan = None
     if browser_factory is None:
-        if not headless:
-            display = display or MANUAL_DEFAULT_DISPLAY
-            try:
-                xvfb = start_private_display(display)
-            except (OSError, ValueError) as exc:
-                print(f"Could not start a private display {display}: {exc}. Use --headless instead.")
-                return 4
-            os.environ['DISPLAY'] = display
-            print(f"Browser display: {display} (own Xvfb)" if xvfb else f"Browser display: {display}")
-        else:
-            print("Browser: headless.")
+        try:
+            plan = choose_display(display, private_display, headless)
+            handle = apply_display_plan(plan)
+        except (ValueError, RuntimeError) as exc:
+            print(exc)
+            return 4 if isinstance(exc, RuntimeError) else 2
+        print(plan.describe())
 
         def browser_factory():
             manager = Stealth().use_sync(sync_playwright())
             p = manager.__enter__()
             browser = p.chromium.launch(
-                headless=bool(headless),
-                args=["--no-sandbox", "--disable-setuid-sandbox"],
+                headless=plan.headless,
+                args=["--no-sandbox", "--disable-setuid-sandbox"] + plan.launch_args,
                 channel="chrome",
             )
             new_page = browser.new_page()  # a fresh context: no profile shared with the sync loop
@@ -5779,73 +6307,86 @@ def run_manual(title, author='', pick=None, media_id=None, list_only=False, audi
                 raise LibbySignInError('Libby sign-in did not reach the shelf')
             return new_page, _close
 
+    claim = None
     try:
-        try:
-            page, close_fn = browser_factory()
-        except Exception as exc:
-            print(f"Could not start a signed-in Libby session: {mask_secrets_in_text(str(exc))}")
-            return 4
+        with artifact_subdir('manual'):
+            try:
+                page, close_fn = browser_factory()
+            except Exception as exc:
+                print(f"Could not start a signed-in Libby session: {mask_secrets_in_text(str(exc))}")
+                return 4
 
-        editions, query = list_audiobook_editions(page, title, author)
-        if not editions:
-            print(f"No audiobook edition of '{title}' matched in this library's search.")
-            return 0 if list_only else 1
-        print(f"\nAudiobook editions matching '{title}' (search: {query}):")
-        for number, row in enumerate(editions, 1):
-            print('  ' + format_edition_line(number, row))
-        if list_only:
-            print("\n--list-only: nothing borrowed, downloaded, returned, or recorded.")
-            return 0
+            editions, query = list_audiobook_editions(page, title, author)
+            if not editions:
+                print(f"No audiobook edition of '{title}' matched in this library's search.")
+                return 0 if list_only else 1
+            print(f"\nAudiobook editions matching '{title}' (search: {query}):")
+            for number, row in enumerate(editions, 1):
+                print('  ' + format_edition_line(number, row))
+            if list_only:
+                print("\n--list-only: nothing borrowed, downloaded, returned, or recorded.")
+                return 0
 
-        try:
-            chosen = choose_edition(editions, pick=pick, media_id=media_id, input_fn=input_fn)
-        except ValueError as exc:
-            print(exc)
-            return 2
-        chosen_id = str(chosen.get('title_id') or '')
-        print(f"Chosen edition: {format_edition_line(editions.index(chosen) + 1, chosen)}")
+            try:
+                chosen = choose_edition(editions, pick=pick, media_id=media_id, input_fn=input_fn)
+            except ValueError as exc:
+                print(exc)
+                return 2
+            chosen_id = str(chosen.get('title_id') or '')
+            print(f"Chosen edition: {format_edition_line(editions.index(chosen) + 1, chosen)}")
 
-        if not navigate_to_shelf(page):
-            print("Could not open the Libby shelf. Nothing was downloaded.")
-            return 4
-        loan = find_loan_for_edition(_loan_entries(page), chosen_id, title, author)
-        if loan is None:
-            print(
-                f"OverDrive {chosen_id} ('{chosen.get('title') or title}') is not on your loans shelf. "
-                "Borrow that edition in Libby first, then run this again. Nothing was borrowed."
+            if not navigate_to_shelf(page):
+                print("Could not open the Libby shelf. Nothing was downloaded.")
+                return 4
+            loan = find_loan_for_edition(_loan_entries(page), chosen_id, title, author)
+            if loan is None:
+                print(
+                    f"OverDrive {chosen_id} ('{chosen.get('title') or title}') is not on your loans shelf. "
+                    "Borrow that edition in Libby first, then run this again. Nothing was borrowed."
+                )
+                return 3
+
+            claim, busy = claim_book_for_hands_on(
+                'manual', title, author, media_ids=[chosen_id],
+                names=[{'title': loan.get('title') or title, 'author': loan.get('author') or author}],
             )
-            return 3
+            if claim is None:
+                print(busy)
+                return CLAIM_BUSY_EXIT
+            claim_log(f"manual mode claimed '{title}' (OverDrive {chosen_id}).")
 
-        from libby_sync import download_loan_for_sync, record_manual_download
-        download = download_loan_for_sync(
-            page, loan.get('title') or title, loan.get('author') or author, media_id=chosen_id or None,
-        )
-        if not download.get('ok'):
-            print(
-                f"Parts not verified ({download.get('detail')}). The loan stays checked out; "
-                "run manual mode again to fill the gaps."
+            from libby_sync import download_loan_for_sync, record_manual_download
+            download = download_loan_for_sync(
+                page, loan.get('title') or title, loan.get('author') or author, media_id=chosen_id or None,
             )
-            return 1
-        returned = return_audiobook_loan(
-            page, download.get('title') or title, download.get('author') or author,
-            media_id=chosen_id or None,
-        )
-        key = record_manual_download(
-            title, author, download, chosen_id, returned, state_path=state_path,
-        )
-        edition_log(f"manual choice: '{title}' -> OverDrive {chosen_id}; recorded under {key!r}.")
-        print(
-            f"Verified {download.get('parts') or 0} part(s) in {download.get('path')}"
-            + (" and returned the loan." if returned else ". The return did not complete; return it in Libby.")
-        )
-        return 0 if returned else 1
+            if not download.get('ok'):
+                print(
+                    f"Parts not verified ({download.get('detail')}). The loan stays checked out; "
+                    "run manual mode again to fill the gaps."
+                )
+                return 1
+            returned = return_audiobook_loan(
+                page, download.get('title') or title, download.get('author') or author,
+                media_id=chosen_id or None,
+            )
+            key = record_manual_download(
+                title, author, download, chosen_id, returned, state_path=state_path,
+            )
+            edition_log(f"manual choice: '{title}' -> OverDrive {chosen_id}; recorded under {key!r}.")
+            print(
+                f"Verified {download.get('parts') or 0} part(s) in {download.get('path')}"
+                + (" and returned the loan." if returned else ". The return did not complete; return it in Libby.")
+            )
+            return 0 if returned else 1
     finally:
+        if claim is not None:
+            claim.release()
         try:
             close_fn()
         except Exception:
             pass
-        if xvfb is not None:
-            xvfb.terminate()
+        if handle is not None:
+            handle.close()
 
 
 def cmd_manual(args):
@@ -5855,7 +6396,7 @@ def cmd_manual(args):
     return run_manual(
         args.manual, author=args.author, pick=args.pick, media_id=args.media_id,
         list_only=args.list_only, audiobooks_root=args.audiobooks_root,
-        headless=args.headless, display=args.display,
+        headless=args.headless, display=args.display, private_display=args.private_display,
     )
 
 
@@ -5999,15 +6540,25 @@ def main(argv=None):
     parser.add_argument('--list-only', action='store_true',
                         help='With --manual, only list the editions; touch nothing else.')
     parser.add_argument('--headless', action='store_true',
-                        help='With --manual, run Chrome headless instead of on a private Xvfb display.')
-    parser.add_argument('--display', default=None,
-                        help='With --manual, the private X display to use (default :67; the sync loop uses :66).')
+                        help='Hands-on modes (--manual and the menu): run Chrome headless, with no screen.')
+    parser.add_argument('--display', default=None, metavar='X',
+                        help='Hands-on modes: use this X display (for example :0). Never the sync loop\'s :66. '
+                             'Without a flag the real screen (DISPLAY or WAYLAND_DISPLAY) is used when reachable, '
+                             'else a private Xvfb.')
+    parser.add_argument('--private-display', action='store_true',
+                        help='Hands-on modes: start a private Xvfb (the first free display from :67) '
+                             'even when a real screen exists.')
     parser.add_argument(
         '--edition-note',
         default='',
         help='Optional note stored with --set-edition (for example the narrator).',
     )
     args = parser.parse_args(argv)
+    screen_flags = bool(args.display or args.private_display or args.headless)
+    if screen_flags and (args.sync or args.list_goodreads):
+        print('--display, --private-display, and --headless are for the hands-on modes '
+              '(--manual and the menu). Automatic mode stays on its own display.')
+        return 2
     if args.manual is not None:
         if args.set_edition is not None or args.clear_edition is not None or args.sync or args.list_goodreads:
             print('--manual cannot be combined with --sync, --list-goodreads, or the edition commands.')
@@ -6032,40 +6583,13 @@ def main(argv=None):
             recheck_days=recheck_days, limit=args.limit,
         )
         return code if isinstance(code, int) else 1
-    run(audiobooks_root=args.audiobooks_root)
-    return 0
+    return cmd_menu(args)
 
 
 # --- How to Run ---
-if __name__ == "__main__" and any(
-        a.split('=')[0] in ('--set-edition', '--clear-edition') for a in sys.argv[1:]
-    ):
-    # Edition bookkeeping only edits the state file. Leave the run log alone.
-    sys.exit(main())
-elif __name__ == "__main__" and any(a.split('=')[0] == '--manual' for a in sys.argv[1:]):
-    # Manual mode keeps its own log so it never touches the sync loop's libby_run.log.
-    with open(MANUAL_LOG_FILE, 'a') as _log:
-        _log_file = masked_stream(_log)
-        sys.stdout = masked_stream(_Tee(sys.__stdout__, _log))
-        sys.stderr = masked_stream(_Tee(sys.__stderr__, _log))
-        code = 1
-        try:
-            code = main()
-        finally:
-            sys.stdout = sys.__stdout__
-            sys.stderr = sys.__stderr__
-            _log_file = None
-    sys.exit(code)
-elif __name__ == "__main__":
-    with open(RUN_LOG_FILE, 'w') as _log:
-        _log_file = _log
-        sys.stdout = _Tee(sys.__stdout__, _log)
-        sys.stderr = _Tee(sys.__stderr__, _log)
-        code = 1
-        try:
-            code = main()
-        finally:
-            sys.stdout = sys.__stdout__
-            sys.stderr = sys.__stderr__
-            _log_file = None
-    sys.exit(code)
+if __name__ == "__main__":
+    _target = log_target_for_argv(sys.argv[1:])
+    if _target is None:
+        # Edition bookkeeping only edits the state file. No log.
+        sys.exit(main())
+    sys.exit(run_with_log(_target[0], _target[1], main))

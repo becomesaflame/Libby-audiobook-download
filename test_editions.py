@@ -7,6 +7,10 @@ import unittest.mock
 from unittest.mock import patch
 
 import libby_download as ld
+import test_support
+
+test_support.isolate_claims()
+
 import libby_sync
 from libby_sync import (
     book_sync_key, clear_book_edition, empty_sync_state, load_sync_state,

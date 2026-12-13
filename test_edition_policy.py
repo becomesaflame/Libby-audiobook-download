@@ -7,6 +7,10 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 import libby_download as ld
+import test_support
+
+test_support.isolate_claims()
+
 import libby_sync
 from libby_sync import (
     _sync_one_book, book_sync_key, decide_sync_action, empty_sync_state, load_sync_state,
