@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <title>to-read</title>
+    <item>
+      <title><![CDATA[The Left Hand of Darkness]]></title>
+      <author_name>Ursula K. Le Guin</author_name>
+      <book_id>18423</book_id>
+      <link>https://www.goodreads.com/review/show/9001</link>
+    </item>
+    <item>
+      <title>Dune</title>
+      <author_name>Frank Herbert</author_name>
+      <book_id>44767458</book_id>
+    </item>
+    <item>
+      <title>   </title>
+      <author_name>Nobody</author_name>
+      <book_id>1</book_id>
+    </item>
+  </channel>
+</rss>

@@ -1,7 +1,17 @@
 libby_config.json
+libby_sync_state.json
 libby_run.log
 logs/
 snapshots/
+debug/
 Libby_Audiobook_Downloads/
 __pycache__/
 *.pyc
+.venv/
+.playwright/
+scripts/libby-sync.env
+pushed_books.txt
+*.pid
+*.lock
+*.tmp
+locks/

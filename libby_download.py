@@ -1,13 +1,41 @@
+import atexit
+import contextlib
+import fcntl
 import os
 import re
 import sys
 import time
+import urllib.parse
 import base64
+import argparse
 import requests
 import json # Import the json library for config file handling
 import threading # Import threading for the lock
+import libby_ledger as led
 from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeoutError
 from playwright_stealth import Stealth # Import the stealth library
+
+
+def share_entrypoint_module(entrypoint=None):
+    """Publish the running script as ``libby_download`` so config is not split.
+
+    ``python libby_download.py`` executes this file as ``__main__``. A later
+    ``import libby_download`` (from libby_sync) would otherwise load a second
+    module whose ``config`` global is still empty. Returns the module that
+    should own ``config``.
+    """
+    entry = entrypoint if entrypoint is not None else sys.modules.get('__main__')
+    if entry is None:
+        return sys.modules.get('libby_download')
+    main_file = getattr(entry, '__file__', None) or ''
+    if os.path.basename(os.path.realpath(main_file)) != 'libby_download.py':
+        return sys.modules.get('libby_download') or entry
+    sys.modules['libby_download'] = entry
+    return entry
+
+
+if __name__ == '__main__':
+    share_entrypoint_module()
 
 # --- Configuration File Path ---
 CONFIG_FILE = 'libby_config.json'
@@ -45,6 +73,87 @@ def log_only(msg):
         except Exception:
             pass
 
+
+# --- HTTP with timeouts ---------------------------------------------------------
+# requests' timeout is per socket operation. When the box was suspended at
+# ~21:20 ET on 2026-12-10 and restored at ~22:07, the Part 15 download sat in
+# the TLS handshake of a dead connection for the whole time, with its 60s
+# timeout never firing. So every call also has a wall-clock limit, enforced
+# from a helper thread that shuts the connection's socket down.
+HTTP_TIMEOUT = (15, 60)  # (connect, read) seconds
+
+
+class HttpDeadlineExceeded(requests.exceptions.Timeout):
+    """The whole request took longer than its wall-clock limit."""
+
+
+def _shutdown_response_socket(response):
+    """Best effort: unblock a thread stuck reading or handshaking on this response."""
+    import socket as _socket
+    candidates = []
+    raw = getattr(response, 'raw', None)
+    for obj in (raw, getattr(raw, '_fp', None), getattr(getattr(raw, '_fp', None), 'fp', None)):
+        sock = getattr(obj, '_sock', None) or getattr(obj, 'sock', None)
+        if sock is not None:
+            candidates.append(sock)
+    conn = getattr(raw, '_connection', None)
+    if getattr(conn, 'sock', None) is not None:
+        candidates.append(conn.sock)
+    for sock in candidates:
+        try:
+            sock.shutdown(_socket.SHUT_RDWR)
+        except Exception:
+            pass
+        try:
+            sock.close()
+        except Exception:
+            pass
+    return bool(candidates)
+
+
+def http_get(url, deadline_s=300, retries=2, retry_wait_s=3, **kwargs):
+    """requests.get with (connect, read) timeouts, a wall-clock deadline, and retries.
+
+    Returns a response whose body has been read. Raises the last
+    requests exception when every attempt fails.
+    """
+    kwargs.setdefault('timeout', HTTP_TIMEOUT)
+    last_error = None
+    for attempt in range(1, retries + 2):
+        holder = {}
+        done = threading.Event()
+
+        def worker():
+            try:
+                response = requests.get(url, stream=True, **kwargs)
+                holder['response'] = response
+                response.content  # read the body here, under the deadline
+                holder['ok'] = True
+            except Exception as exc:  # reported by the caller thread
+                holder['error'] = exc
+            finally:
+                done.set()
+
+        thread = threading.Thread(target=worker, daemon=True)
+        thread.start()
+        if not done.wait(deadline_s):
+            _shutdown_response_socket(holder.get('response'))
+            done.wait(2)
+            last_error = HttpDeadlineExceeded(
+                f'request exceeded its {deadline_s}s wall-clock limit')
+        elif 'error' in holder:
+            last_error = holder['error']
+            if not isinstance(last_error, (requests.exceptions.Timeout,
+                                           requests.exceptions.ConnectionError,
+                                           requests.exceptions.ChunkedEncodingError)):
+                raise last_error
+        else:
+            return holder['response']
+        if attempt <= retries:
+            print(f"  HTTP attempt {attempt} failed ({type(last_error).__name__}: {last_error}); retrying...")
+            time.sleep(retry_wait_s)
+    raise last_error
+
 # --- Testing Configuration ---
 AUTO_SELECT_FIRST_AUDIOBOOK = True  # Set to False for manual selection
 
@@ -61,6 +170,7 @@ active_downloads_count = 0
 _latest_libby_part_number_trigger = None # Global variable to store the last part number seen in a Libby URL
 _libby_url_template = None # Captured from first part trigger, used to construct URLs for missing parts
 _signed_spine_urls = {} # spine_index -> full signed Libby URL, captured from openbook data
+_sniffed_spine_urls = {} # part -> signed URL read from the player's manifest/JS responses
 _last_seen_part = 0 # Most recent part number triggered by Libby, in or out of order (used for gap detection)
 max_part_number_seen = 0 # Highest part number seen in ANY trigger, even out-of-order/unaccepted ones
 _trigger_seq = 0 # Bumped on every part trigger; lets seek probes wait for a FRESH trigger instead of reading stale state
@@ -87,7 +197,7 @@ def reset_download_state():
     global downloaded_parts, found_parts, max_part_number_found
     global active_downloads_count, _latest_libby_part_number_trigger
     global _libby_url_template, _signed_spine_urls, _last_seen_part
-    global max_part_number_seen, _trigger_seq, downloads_enabled
+    global max_part_number_seen, _trigger_seq, downloads_enabled, _sniffed_spine_urls
 
     downloaded_parts = set()
     found_parts = set()
@@ -96,6 +206,7 @@ def reset_download_state():
     _latest_libby_part_number_trigger = None
     _libby_url_template = None
     _signed_spine_urls = {}
+    _sniffed_spine_urls = {}
     _last_seen_part = 0
     max_part_number_seen = 0
     _trigger_seq = 0
@@ -127,22 +238,172 @@ def close_audiobook_player(page):
         return False
 
 
+def mask_card_number(card):
+    """Last 4 characters only. The rest of the card number is never logged."""
+    raw = re.sub(r'\s+', '', str(card or ''))
+    if len(raw) < 4:
+        return '****'
+    return '****' + raw[-4:]
+
+
+def format_card_entry_log(card):
+    return f"Entering library card number: {mask_card_number(card)}"
+
+
+def format_pin_entry_log():
+    """Do not reveal the PIN or how long it is."""
+    return "PIN: set"
+
+
+def shelf_is_ready_from_signals(tile_count=0, has_tile_list=False, visible_text=''):
+    """True when the shelf UI is up, including a shelf with zero loans and holds.
+
+    A tile is sufficient but not required. The list container, a Loans/Holds
+    count (including 0), or an empty-state phrase also counts.
+    """
+    try:
+        if int(tile_count or 0) > 0:
+            return True
+    except (TypeError, ValueError):
+        pass
+    if has_tile_list:
+        return True
+    text = re.sub(r'\s+', ' ', str(visible_text or '')).strip()
+    if not text:
+        return False
+    if re.search(r'\bLoans\s+\d+\b', text, re.I):
+        return True
+    if re.search(r'\bHolds\s+\d+\b', text, re.I):
+        return True
+    lowered = text.lower()
+    for phrase in (
+        'your shelf is empty',
+        'shelf is empty',
+        'no loans',
+        'no holds',
+        'nothing on your shelf',
+    ):
+        if phrase in lowered:
+            return True
+    return False
+
+
+def _locator_is_visible(page, selector):
+    try:
+        loc = page.locator(selector)
+        if loc.count() == 0:
+            return False
+        return bool(loc.first.is_visible())
+    except Exception:
+        return False
+
+
+def read_shelf_signals(page):
+    """Read shelf-ready signals from the live page. Does not require a tile."""
+    has_tile_list = _locator_is_visible(page, '.title-list-tiles')
+    tile_count = 0
+    try:
+        if has_tile_list:
+            tile_count = page.locator('.title-list-tiles .title-tile').count()
+    except Exception:
+        tile_count = 0
+    if shelf_is_ready_from_signals(tile_count=tile_count, has_tile_list=has_tile_list):
+        return True
+    # Container missing: an empty shelf can be only a Loans 0 / Holds 0 header.
+    visible = ''
+    try:
+        visible = page.locator('body').inner_text(timeout=1000)
+    except Exception:
+        visible = ''
+    return shelf_is_ready_from_signals(
+        tile_count=tile_count, has_tile_list=has_tile_list, visible_text=visible,
+    )
+
+
+def wait_for_shelf_ready(page, timeout_ms=None):
+    """Wait until the shelf is showing, even when it has no loan or hold tiles."""
+    timeout_ms = PLAYWRIGHT_TIMEOUT_MS if timeout_ms is None else timeout_ms
+    deadline = time.time() + (timeout_ms / 1000.0)
+    while True:
+        if read_shelf_signals(page):
+            return True
+        if time.time() >= deadline:
+            return False
+        time.sleep(0.4)
+
+
+SHELF_EXIT_LINK_SELECTORS = (
+    'button:text-is("Go To Shelf")',
+    'a:text-is("Go To Shelf")',
+    'button:text-is("Keep Browsing")',
+    'a:text-is("Keep Browsing")',
+)
+
+
+def _open_shelf_once(page):
+    """Get to the shelf by whichever route is available. Returns the route used.
+
+    1. The footer Shelf tab, when it is on screen.
+    2. "Go To Shelf" / "Keep Browsing" on a hold or borrow confirmation screen,
+       which has no footer.
+    3. The direct URL, library-scoped when the library key is known.
+    """
+    footer = page.locator('#footer-nav-shelf')
+    try:
+        if footer.count() and footer.first.is_visible():
+            footer.first.click(timeout=min(PLAYWRIGHT_TIMEOUT_MS, 8000))
+            return 'footer'
+    except Exception:
+        pass
+    clicked = _click_first_visible_selector(page, SHELF_EXIT_LINK_SELECTORS)
+    if clicked:
+        return 'exit-link'
+    key = ''
+    try:
+        key = current_library_key() or ''
+    except Exception:
+        key = ''
+    url = f'https://libbyapp.com/shelf/{key}' if key else 'https://libbyapp.com/shelf'
+    print(f"  No Shelf tab on this screen. Opening {url}")
+    page.goto(url, wait_until='domcontentloaded', timeout=PLAYWRIGHT_TIMEOUT_MS)
+    return 'url'
+
+
 def navigate_to_shelf(page, screenshot_dir=None):
-    """Leave the player if open, then open the shelf tab and wait for loan tiles."""
+    """Leave the player if open, then open the shelf.
+
+    Works from the shelf, the player, and the footer-less hold / borrow
+    confirmation screens. An empty shelf (no loans and no holds) is success.
+    Search, borrow, and hold do not wait on shelf tiles; they run after this returns.
+    """
     print("Returning to shelf...")
     try:
         # Footer nav is behind the player iframe and not clickable until Back is pressed.
         close_audiobook_player(page)
-        page.click('#footer-nav-shelf', timeout=PLAYWRIGHT_TIMEOUT_MS)
+        route = _open_shelf_once(page)
         try:
             page.wait_for_load_state('networkidle', timeout=PLAYWRIGHT_TIMEOUT_MS)
         except PlaywrightTimeoutError:
             pass
         time.sleep(2)
-        if screenshot_dir:
-            screenshot_path = os.path.join(screenshot_dir, "14_on_shelf_page.png")
-            page.screenshot(path=screenshot_path)
-        page.wait_for_selector('.title-list-tiles .title-tile', timeout=PLAYWRIGHT_TIMEOUT_MS)
+        # Debug shots stay in ./debug even if a caller passes the audiobooks root.
+        save_debug_screenshot(page, "14_on_shelf_page.png")
+        ready = wait_for_shelf_ready(page)
+        if not ready and route != 'url':
+            # The click may have landed on a confirmation screen that is not
+            # the shelf yet. Go straight to the URL once.
+            print("  Shelf not showing after the click. Opening the shelf URL.")
+            key = current_library_key() or ''
+            page.goto(
+                f'https://libbyapp.com/shelf/{key}' if key else 'https://libbyapp.com/shelf',
+                wait_until='domcontentloaded', timeout=PLAYWRIGHT_TIMEOUT_MS,
+            )
+            time.sleep(2)
+            ready = wait_for_shelf_ready(page)
+        if not ready:
+            print("Error: Could not return to the shelf.")
+            save_snapshot(page, "shelf_return_failed")
+            return False
         return True
     except PlaywrightTimeoutError:
         print("Error: Could not return to the shelf.")
@@ -155,25 +416,287 @@ def navigate_to_shelf(page, screenshot_dir=None):
 
 
 SNAPSHOT_DIR = 'snapshots'
+# Numbered Playwright screenshots (01_initial_load.png and the rest) go here,
+# never into the audiobooks root that ShareSync mirrors.
+DEBUG_SCREENSHOT_DIR = 'debug'
+
+
+def debug_screenshot_path(filename):
+    """Path for a diagnostic screenshot. Always under ./debug."""
+    return os.path.join(DEBUG_SCREENSHOT_DIR, os.path.basename(str(filename or 'screenshot.png')))
+
+
+# --- Secrets on screen -------------------------------------------------------
+# Libby prints the full library card number on the borrow / hold / partner
+# "Checking" screens and in the card field during sign-in. Screenshots of those
+# screens are skipped and saved HTML has the number masked to ****1234.
+
+def _card_secrets(cfg=None):
+    cfg = config if cfg is None else cfg
+    card = str((cfg or {}).get('LIBRARY_CARD_NUMBER') or '').strip() if isinstance(cfg, dict) else ''
+    return [card] if len(card) >= 4 else []
+
+
+def mask_secrets_in_text(text, cfg=None):
+    """Replace the card number with ****<last4>. Other text is unchanged."""
+    if not text:
+        return text
+    for card in _card_secrets(cfg):
+        text = text.replace(card, mask_card_number(card))
+        spaced = ' '.join(card[i:i + 4] for i in range(0, len(card), 4))
+        if spaced != card:
+            text = text.replace(spaced, mask_card_number(card))
+    return text
+
+
+def text_shows_card_number(text, cfg=None):
+    if not text:
+        return False
+    for card in _card_secrets(cfg):
+        if card in text:
+            return True
+        spaced = ' '.join(card[i:i + 4] for i in range(0, len(card), 4))
+        if spaced in text:
+            return True
+    return False
+
+
+_INPUT_VALUES_JS = """() => Array.from(document.querySelectorAll('input, textarea')).map(
+    el => ({type: (el.type || '').toLowerCase(), value: el.value || ''}))"""
+
+
+def page_shows_secret(page, html=None, cfg=None):
+    """True when the page (or a frame) shows the card number or a filled PIN field.
+
+    Fails closed: if the page cannot be read, it is treated as showing a secret
+    so no screenshot is written.
+    """
+    try:
+        if html is None:
+            html = page.content()
+        if text_shows_card_number(html, cfg):
+            return True
+        frames = list(getattr(page, 'frames', []) or [])
+        targets = frames if frames else [page]
+        for target in targets:
+            try:
+                values = target.evaluate(_INPUT_VALUES_JS) or []
+            except Exception:
+                continue
+            for item in values:
+                value = str(item.get('value') or '')
+                if not value:
+                    continue
+                if item.get('type') == 'password':
+                    return True
+                if text_shows_card_number(value, cfg) or text_shows_card_number(re.sub(r'\D', '', value), cfg):
+                    return True
+        return False
+    except Exception:
+        return True
+
+
+def save_debug_screenshot(page, filename):
+    """Write a diagnostic screenshot under ./debug, not the audiobooks folder.
+
+    Skipped when the screen shows the library card number or a filled PIN.
+    """
+    try:
+        if page_shows_secret(page):
+            print(f"  [debug] screenshot {filename} skipped: the screen shows the library card or PIN.")
+            return ''
+        os.makedirs(DEBUG_SCREENSHOT_DIR, exist_ok=True)
+        path = debug_screenshot_path(filename)
+        page.screenshot(path=path)
+        return path
+    except Exception as e:
+        print(f"  [debug] screenshot failed for {filename}: {e}")
+        return ''
 
 
 def save_snapshot(page, name):
     """Save a full-page screenshot plus the page's and player iframe's HTML under
-    snapshots/, so element structure at each screen can be inspected offline."""
+    snapshots/, so element structure at each screen can be inspected offline.
+
+    The HTML always has the card number masked. The PNG is skipped when the
+    screen shows the card number or a filled PIN field.
+    """
     try:
         os.makedirs(SNAPSHOT_DIR, exist_ok=True)
         base = os.path.join(SNAPSHOT_DIR, f"{time.strftime('%Y%m%d-%H%M%S')}_{name}")
-        page.screenshot(path=f"{base}.png", full_page=True)
+        html = page.content()
+        secret = page_shows_secret(page, html=html)
+        if not secret:
+            page.screenshot(path=f"{base}.png", full_page=True)
         with open(f"{base}.html", 'w') as f:
-            f.write(page.content())
+            f.write(mask_secrets_in_text(html))
         for frame in page.frames:
             if 'listen.libbyapp.com' in frame.url:
                 with open(f"{base}_player_iframe.html", 'w') as f:
-                    f.write(frame.content())
+                    f.write(mask_secrets_in_text(frame.content()))
                 break
-        print(f"  [snapshot] saved {base}.(png|html)")
+        if secret:
+            print(f"  [snapshot] saved {base}.html (card masked; screenshot skipped because the screen shows the card)")
+        else:
+            print(f"  [snapshot] saved {base}.(png|html)")
     except Exception as e:
         print(f"  [snapshot] failed for {name}: {e}")
+
+
+# --- Browser health ------------------------------------------------------------
+CLOSED_TARGET_MARKERS = (
+    'target page, context or browser has been closed',
+    'browser has been closed',
+    'target closed',
+    'browser closed',
+    'connection closed',
+    'has been disconnected',
+)
+# Exit code for a pass that stopped because Chrome could not be relaunched.
+# run_live.sh retries anything other than 0/1 after 10 minutes.
+EXIT_BROWSER_FAILED = 4
+
+
+class LibbySignInError(RuntimeError):
+    """The sign-in walk did not reach the shelf."""
+
+
+def is_closed_target_error(exc):
+    text = str(exc or '').lower()
+    return any(marker in text for marker in CLOSED_TARGET_MARKERS)
+
+
+def page_is_alive(page):
+    """False when the page, its context, or the browser is gone."""
+    if page is None:
+        return False
+    try:
+        if page.is_closed():
+            return False
+    except Exception as exc:
+        return not is_closed_target_error(exc)
+    try:
+        browser = page.context.browser
+        if browser is not None and not browser.is_connected():
+            return False
+    except Exception as exc:
+        if is_closed_target_error(exc):
+            return False
+    try:
+        page.evaluate('1')
+    except Exception as exc:
+        # A navigation in flight also throws here; only a closed target counts.
+        if is_closed_target_error(exc):
+            return False
+    return True
+
+
+class BrowserSession:
+    """Owns the Chrome instance for a sync pass and can relaunch it.
+
+    ``launcher`` returns ``(browser, page)`` for a signed-in shelf page.
+    """
+
+    def __init__(self, launcher, max_attempts=3, max_relaunches=8, backoff_s=(15, 60), sleep=time.sleep):
+        self.launcher = launcher
+        self.max_attempts = max_attempts
+        self.max_relaunches = max_relaunches
+        self.backoff_s = tuple(backoff_s)
+        self.sleep = sleep
+        self.browser = None
+        self.page = None
+        self.relaunches = 0
+        self.gave_up = False
+
+    def start(self):
+        self.browser, self.page = self.launcher()
+        return self.page
+
+    def alive(self):
+        return page_is_alive(self.page)
+
+    def _close_quietly(self):
+        browser, self.browser, self.page = self.browser, None, None
+        if browser is not None:
+            try:
+                browser.close()
+            except Exception:
+                pass
+
+    def close(self):
+        self._close_quietly()
+
+    def relaunch(self):
+        """Replace a dead browser. Returns True with a new signed-in page.
+
+        Tries ``max_attempts`` times in a row. After ``max_relaunches`` in one
+        pass, or when every attempt fails, sets ``gave_up`` and returns False.
+        """
+        if self.relaunches >= self.max_relaunches:
+            print(f"  Browser relaunch limit reached ({self.max_relaunches} this pass); stopping the pass.")
+            self.gave_up = True
+            return False
+        self._close_quietly()
+        for attempt in range(1, self.max_attempts + 1):
+            try:
+                print(f"  Relaunching Chrome and signing in again (attempt {attempt}/{self.max_attempts})...")
+                self.start()
+                self.relaunches += 1
+                print("  Browser relaunched and signed in.")
+                return True
+            except Exception as exc:
+                print(f"  Relaunch attempt {attempt} failed: {mask_secrets_in_text(str(exc))}")
+                self._close_quietly()
+                if attempt < self.max_attempts:
+                    delay = self.backoff_s[min(attempt - 1, len(self.backoff_s) - 1)] if self.backoff_s else 0
+                    if delay:
+                        self.sleep(delay)
+        self.gave_up = True
+        print("  Chrome could not be relaunched; stopping the pass early.")
+        return False
+
+
+# --- Signed part URLs from the player's own traffic -------------------------------
+_SPINE_URL_RE = re.compile(
+    r'([^"\'\s\\<>()]*?Part(\d+)\.mp3\?cmpt=[A-Za-z0-9+/=%_-]+--[a-f0-9]+)',
+    re.IGNORECASE,
+)
+
+
+def extract_spine_urls(text, base_url=''):
+    """{part_number: absolute signed URL} for every PartNN.mp3?cmpt=… in text."""
+    found = {}
+    for match in _SPINE_URL_RE.finditer(text or ''):
+        raw = match.group(1).replace('\\/', '/')
+        try:
+            part = int(match.group(2))
+        except ValueError:
+            continue
+        url = urllib.parse.urljoin(base_url, raw) if base_url else raw
+        if url.startswith('http') and part not in found:
+            found[part] = url
+    return found
+
+
+def capture_spine_urls_from_response(response):
+    """Remember signed part URLs listed in the player's manifest/JS responses."""
+    try:
+        url = response.url
+        if 'listen.libbyapp.com' not in url or '.mp3' in url.lower():
+            return
+        ctype = (response.headers.get('content-type') or '').lower()
+        if not any(kind in ctype for kind in ('json', 'javascript', 'html', 'text')):
+            return
+        text = response.text()
+        if 'cmpt=' not in text:
+            return
+        found = extract_spine_urls(text[:8_000_000], base_url=url)
+        if found:
+            with active_downloads_lock:
+                for part, signed in found.items():
+                    _sniffed_spine_urls.setdefault(part, signed)
+    except Exception:
+        return
 
 
 # The Libby player's scrubber is the "seekometer": a horizontal tape that spans
@@ -420,8 +943,68 @@ def fill_gap_with_15s_skips(page, player_frame, landed_part, lo_px=None, skip_bu
             print(f"  Gap recovery: {skip_clicks}/{skip_budget} skips so far, next still-missing part is {next_expected_part()} (filling up to {landed_part - 1})")
 
 # --- Configuration Management Functions ---
-def load_config():
-    """Loads configuration from a JSON file, or prompts user if not found/incomplete."""
+def default_download_directory():
+    """Historical default: ./Libby_Audiobook_Downloads next to the working directory."""
+    return os.path.join(os.getcwd(), 'Libby_Audiobook_Downloads')
+
+
+def resolve_audiobooks_root(config=None, cli_override=None):
+    """Where audiobook folders are written.
+
+    Precedence: ``--audiobooks-root``, then ``LIBBY_AUDIOBOOKS_ROOT``, then
+    ``LIBBY_DOWNLOAD_DIRECTORY``, then config ``AUDIOBOOKS_ROOT``, then config
+    ``DOWNLOAD_DIRECTORY``, then the historical default. Returns ``(path, source)``.
+    """
+    config = config or {}
+    if cli_override and str(cli_override).strip():
+        return str(cli_override).strip(), 'cli'
+    for env_name in ('LIBBY_AUDIOBOOKS_ROOT', 'LIBBY_DOWNLOAD_DIRECTORY'):
+        value = os.environ.get(env_name, '').strip()
+        if value:
+            return value, 'env:' + env_name
+    for key in ('AUDIOBOOKS_ROOT', 'DOWNLOAD_DIRECTORY'):
+        value = config.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip(), 'config:' + key
+    return default_download_directory(), 'default'
+
+
+def _apply_audiobooks_root(config, interactive, cli_override=None):
+    """Set config['DOWNLOAD_DIRECTORY'] to the runtime audiobooks root.
+
+    A CLI or env override is not written back over the saved DOWNLOAD_DIRECTORY.
+    When nothing is configured and this is interactive, the historical prompt
+    still runs. When nothing is configured and this is not interactive, the
+    historical default is used in memory only.
+    """
+    saved = config.get('DOWNLOAD_DIRECTORY')
+    saved = saved.strip() if isinstance(saved, str) else ''
+    path, source = resolve_audiobooks_root(config, cli_override=cli_override)
+    if source == 'default' and interactive:
+        typed = input(f"Enter download directory (default: {path}): ") or path
+        config['DOWNLOAD_DIRECTORY'] = typed
+        save_config(config)
+        path = typed
+        source = 'config:DOWNLOAD_DIRECTORY'
+        saved = typed
+    elif source != 'default' and source != 'config:DOWNLOAD_DIRECTORY':
+        print(f"Audiobooks root ({source}): {path}")
+    config['_SAVED_DOWNLOAD_DIRECTORY'] = saved
+    config['_AUDIOBOOKS_ROOT_SOURCE'] = source
+    config['DOWNLOAD_DIRECTORY'] = path
+    if source != 'default' and path and not os.path.exists(path):
+        os.makedirs(path)
+        print(f"Created download directory: {path}")
+    return config
+
+
+def load_config(interactive=True, cli_audiobooks_root=None):
+    """Loads configuration from a JSON file, or prompts user if not found/incomplete.
+
+    Sync mode passes interactive=False so a cron run never blocks on input().
+    Missing card fields stay missing and the caller reports them. The audiobooks
+    root falls back to ./Libby_Audiobook_Downloads when no directory is configured.
+    """
     config = {}
     if os.path.exists(CONFIG_FILE):
         try:
@@ -429,38 +1012,57 @@ def load_config():
                 config = json.load(f)
             print(f"Loaded configuration from {CONFIG_FILE}.")
         except json.JSONDecodeError:
-            print(f"Error reading {CONFIG_FILE}. It might be corrupted. Re-prompting for details.")
+            if interactive:
+                print(f"Error reading {CONFIG_FILE}. It might be corrupted. Re-prompting for details.")
+            else:
+                print(f"Error reading {CONFIG_FILE}. It might be corrupted.")
             config = {} # Reset config if corrupted
     else:
-        print(f"Configuration file {CONFIG_FILE} not found. Will prompt for details.")
+        if interactive:
+            print(f"Configuration file {CONFIG_FILE} not found. Will prompt for details.")
+        else:
+            print(f"Configuration file {CONFIG_FILE} not found.")
 
-    # Check for required fields and prompt if missing
-    # LIBRARY_CARD_USAGE_OPTION_INDEX and LIBRARY_SEARCH_RESULT_INDEX are handled dynamically in run()
-    required_fields = ['LIBRARY_CARD_NUMBER', 'LIBBY_PASSWORD', 'LIBRARY', 'DOWNLOAD_DIRECTORY']
+    # Check for required fields and prompt if missing.
+    # LIBRARY_CARD_USAGE_OPTION_INDEX and LIBRARY_SEARCH_RESULT_INDEX are handled dynamically in run().
+    # The download directory is resolved separately so a CLI/env/AUDIOBOOKS_ROOT
+    # override does not get prompted away.
+    required_fields = ['LIBRARY_CARD_NUMBER', 'LIBBY_PASSWORD', 'LIBRARY']
     for field in required_fields:
         if field not in config or not config[field]:
+            if not interactive:
+                continue
             if field == 'LIBRARY_CARD_NUMBER':
                 config[field] = input(f"Please enter your {field.replace('_', ' ')}: ")
             elif field == 'LIBBY_PASSWORD':
                 config[field] = input(f"Please enter your {field.replace('_', ' ')} (PIN): ")
             elif field == 'LIBRARY':
                 config[field] = input(f"Please enter your {field.replace('_', ' ')} (e.g., [REDACTED]): ")
-            elif field == 'DOWNLOAD_DIRECTORY':
-                default_dir = os.path.join(os.getcwd(), "Libby_Audiobook_Downloads")
-                config[field] = input(f"Enter download directory (default: {default_dir}): ") or default_dir
             save_config(config) # Save after each new input
 
-    # Ensure DOWNLOAD_DIRECTORY exists
-    if not os.path.exists(config['DOWNLOAD_DIRECTORY']):
-        os.makedirs(config['DOWNLOAD_DIRECTORY'])
-        print(f"Created download directory: {config['DOWNLOAD_DIRECTORY']}")
-
-    return config
+    return _apply_audiobooks_root(config, interactive, cli_override=cli_audiobooks_root)
 
 def save_config(config_data):
-    """Saves configuration to a JSON file."""
+    """Saves configuration to a JSON file.
+
+    Runtime-only keys (names starting with ``_``) are omitted. A CLI or
+    environment override, or ``AUDIOBOOKS_ROOT``, does not replace a saved
+    ``DOWNLOAD_DIRECTORY``.
+    """
+    to_save = {}
+    for key, value in config_data.items():
+        if str(key).startswith('_'):
+            continue
+        to_save[key] = value
+    source = config_data.get('_AUDIOBOOKS_ROOT_SOURCE') or ''
+    if source == 'cli' or str(source).startswith('env:') or source == 'config:AUDIOBOOKS_ROOT':
+        saved = config_data.get('_SAVED_DOWNLOAD_DIRECTORY') or ''
+        if saved:
+            to_save['DOWNLOAD_DIRECTORY'] = saved
+        else:
+            to_save.pop('DOWNLOAD_DIRECTORY', None)
     with open(CONFIG_FILE, 'w') as f:
-        json.dump(config_data, f, indent=4)
+        json.dump(to_save, f, indent=4)
     print(f"Saved configuration to {CONFIG_FILE}.")
 
 def collect_shelf_titles(page, format_class):
@@ -547,6 +1149,9 @@ def hold_status_from_tile(tile):
 
 def pause_browser_for_manual_borrow():
     """Leave Playwright open so the user can tap Borrow in the Libby UI."""
+    if not _SCREEN_VISIBLE:
+        print("\nWarning: this browser is on a private or headless screen, so you cannot see it. "
+              "Rerun with --display :N on a desktop to borrow by hand.")
     print("\nBrowser left open — tap 'Borrow' on the Libby shelf (or in title details).")
     print("After borrowing, re-run this script once the tile shows 'Open Audiobook'.")
     try:
@@ -658,31 +1263,27 @@ def borrow_audiobook_hold(page, tile, title):
     save_snapshot(page, "after_borrow_click")
 
     # Libby opens a borrow confirmation page (title "Borrow: …") with a
-    # .circ-confirm-button. Do NOT match :has-text("Borrow") broadly — the shelf
-    # behind still has a disabled "Ready to borrow!" whisperer that steals the hit.
-    confirm = page.locator('button.circ-confirm-button')
-    try:
-        confirm.first.wait_for(state='visible', timeout=PLAYWRIGHT_TIMEOUT_MS)
-        print("Confirming borrow...")
-        confirm.first.scroll_into_view_if_needed()
-        confirm.first.click(timeout=PLAYWRIGHT_TIMEOUT_MS)
-        try:
-            page.wait_for_load_state('networkidle', timeout=PLAYWRIGHT_TIMEOUT_MS)
-        except PlaywrightTimeoutError:
-            pass
-        time.sleep(2)
+    # .circ-confirm-button, sometimes after a partner-library "Checking" screen.
+    # Do NOT match :has-text("Borrow") broadly — the shelf behind still has a
+    # disabled "Ready to borrow!" whisperer that steals the hit.
+    confirmed = _confirm_circ_action(page, 'borrow')
+    if confirmed == CIRC_LOAN_CAP:
+        return False
+    if confirmed == CIRC_CONFIRMED:
         save_snapshot(page, "after_borrow_confirm")
-    except PlaywrightTimeoutError:
-        # Some flows may complete without a confirm sheet.
-        print("  (No borrow confirm button appeared; checking for loan directly.)")
-    except Exception as e:
-        print(f"  (Borrow confirm failed: {e})")
+    else:
+        print("  (Checking for the loan directly.)")
 
     print("Waiting for borrow to complete...")
     # Success page appears immediately; shelf tiles behind may stay stale for a while.
     wait_sec = min(45, PLAYWRIGHT_TIMEOUT_MS / 1000.0)
     deadline = time.time() + wait_sec
+    retries_left = 2
     while time.time() < deadline:
+        if retry_after_circ_error(page, 'borrow', retries_left):
+            retries_left -= 1
+            deadline = time.time() + wait_sec
+            continue
         if borrow_success_visible(page, title):
             print(f"Borrow succeeded: '{title}' (Open Audiobook on success page).")
             save_snapshot(page, "after_borrow_loan")
@@ -708,6 +1309,1721 @@ def borrow_audiobook_hold(page, tile, title):
     print(f"Timed out waiting for '{title}' borrow to complete.")
     save_snapshot(page, "borrow_timeout")
     return False
+
+
+# LIVE TEST: catalog search, the audiobook filter, and Place Hold / Borrow on
+# the title page. These selectors mirror the shelf tile and borrow-confirm
+# patterns already used above. They have not been run against a signed-in
+# Libby session.
+LIBBY_SEARCH_OPEN_SELECTORS = (
+    '#footer-nav-search',  # LIVE TEST
+    'button[aria-label="Search"]',  # LIVE TEST
+    'a[aria-label="Search"]',  # LIVE TEST
+    'button[aria-label*="Search"]',  # LIVE TEST
+    'button.header-search-button',  # LIVE TEST
+)
+LIBBY_SEARCH_INPUT_SELECTORS = (
+    'input[type="search"]',  # LIVE TEST
+    'input[aria-label*="Search"]',  # LIVE TEST
+    'input[placeholder*="Search"]',  # LIVE TEST
+)
+LIBBY_SEARCH_RESULT_ROOT_SELECTORS = (
+    # Verified live 2026-12-10: Libby's search route renders result tiles in
+    # div.chaining-group.title-list.title-list-tiles. Only used on /search/ URLs.
+    '.chaining-group.title-list.title-list-tiles',
+    '.chaining-group.title-list',
+    '.title-list-tiles',
+    '.search-results',  # LIVE TEST
+    '.search-result-list',  # LIVE TEST
+    '[data-test-id="search-results"]',  # LIVE TEST
+)
+LIBBY_AUDIOBOOK_FILTER_SELECTORS = (
+    'button:has-text("Audiobooks")',  # LIVE TEST
+    'button:has-text("Audiobook")',  # LIVE TEST
+    'a:has-text("Audiobooks")',  # LIVE TEST
+    '[role="tab"]:has-text("Audiobook")',  # LIVE TEST
+)
+LIBBY_PLACE_HOLD_SELECTORS = (
+    'button:text-is("Place Hold")',  # search-result tile, verified live 2026-12-10
+    'a[href*="/hold"]',  # LIVE TEST — parallel to the shelf a[href*="/borrow"]
+    'button:has-text("Place Hold")',  # LIVE TEST
+    'a:has-text("Place Hold")',  # LIVE TEST
+)
+LIBBY_TITLE_BORROW_SELECTORS = (
+    'button:text-is("Borrow")',  # search-result tile, verified live 2026-12-10
+    'a[href*="/borrow"]',  # same href shape as borrow_audiobook_hold; LIVE TEST on the title page
+    'button.circ-option-action:has-text("Borrow")',  # LIVE TEST
+    'a:has-text("Borrow")',  # LIVE TEST
+)
+LIBBY_ACTION_REGION_SELECTORS = (
+    '.title-details-actions',  # LIVE TEST
+    '.circ-options',  # LIVE TEST
+    '.title-action-button-container',  # LIVE TEST
+)
+
+
+def _click_first_visible_selector(scope, selectors):
+    """Click the first visible match. Returns the selector used, or None."""
+    for selector in selectors:
+        try:
+            loc = scope.locator(selector)
+            if loc.count() == 0:
+                continue
+            target = loc.first
+            if not target.is_visible():
+                continue
+            target.scroll_into_view_if_needed()
+            target.click(timeout=PLAYWRIGHT_TIMEOUT_MS)
+            return selector
+        except Exception:
+            continue
+    return None
+
+
+# Partner libraries (CW MARS, MVLC): Libby first shows a "Checking" screen,
+# "This title is at <partner>. You can borrow/request it with your <home> card!",
+# with a Continue answer button. The usual circ-confirm-button comes after it.
+PARTNER_CONTINUE_SELECTORS = (
+    'ul.interview-answers button.interview-answer-action:has-text("Continue")',  # verified live 2026-12-10
+    '.interview-answers button:has-text("Continue")',
+)
+# "Something didn't work." screen after a confirm, with Try Again / Keep Browsing / Go To Shelf.
+CIRC_TRY_AGAIN_SELECTORS = (
+    '.circ-exit-option button.circ-option-action:has-text("Try Again")',  # verified live 2026-12-10
+    'button.circ-option-action:has-text("Try Again")',
+)
+CIRC_ERROR_PHRASES = (
+    "something didn't work",
+    'something didn\u2019t work',
+    'unexpected problem while performing this task',
+)
+CIRC_CONFIRMED = 'confirmed'
+CIRC_NO_CONFIRM = 'no_confirm'
+CIRC_LOAN_CAP = 'loan_cap'
+DEFAULT_LOAN_LIMIT = 10
+_LOAN_COUNT_RE = re.compile(r'(\d+)\s+of\s+(\d+)\s+loans', re.IGNORECASE)
+_HOLD_COUNT_RE = re.compile(r'(\d+)\s+of\s+(\d+)\s+holds', re.IGNORECASE)
+DEFAULT_HOLD_LIMIT = 10
+CIRC_HOLD_RESERVED = 'hold_reserved'
+
+
+def parse_loan_counts(text):
+    """(used, limit) from Libby's "3 of 10 loans" card text, or None.
+
+    The circ sheet lists every card (the partner card shows "-- of --"); the
+    highest used count among cards with real numbers is returned.
+    """
+    best = None
+    for used, limit in _LOAN_COUNT_RE.findall(text or ''):
+        pair = (int(used), int(limit))
+        if best is None or pair[0] > best[0]:
+            best = pair
+    return best
+
+
+def parse_hold_counts(text):
+    """(used, limit) from Libby's "2 of 10 holds" card text, or None."""
+    best = None
+    for used, limit in _HOLD_COUNT_RE.findall(text or ''):
+        pair = (int(used), int(limit))
+        if best is None or pair[0] > best[0]:
+            best = pair
+    return best
+
+
+def _reserve_from_config(name, cfg=None):
+    cfg = config if cfg is None else cfg
+    try:
+        value = int((cfg or {}).get(name, 1))
+    except (TypeError, ValueError, AttributeError):
+        value = 1
+    return max(0, value)
+
+
+def reserve_holds_from_config(cfg=None):
+    """Hold slots kept free (LIBBY_RESERVE_HOLDS, default 1)."""
+    return _reserve_from_config('LIBBY_RESERVE_HOLDS', cfg)
+
+
+def reserve_loans_from_config(cfg=None):
+    """Loan slots kept free for instant borrows (LIBBY_RESERVE_LOANS, default 1)."""
+    return _reserve_from_config('LIBBY_RESERVE_LOANS', cfg)
+
+
+def hold_limit_from_config(cfg=None):
+    cfg = config if cfg is None else cfg
+    try:
+        value = int((cfg or {}).get('LIBBY_HOLD_LIMIT') or DEFAULT_HOLD_LIMIT)
+    except (TypeError, ValueError, AttributeError):
+        value = DEFAULT_HOLD_LIMIT
+    return value if value > 0 else DEFAULT_HOLD_LIMIT
+
+
+def _shelf_nav_count(page, kind):
+    try:
+        loc = page.locator(f'.screen-shelf-collation-nav-{kind}-count')
+        if loc.count() == 0:
+            return None
+        text = normalize_text(loc.first.text_content() or '')
+        m = re.search(r'\d+', text)
+        return int(m.group(0)) if m else None
+    except Exception:
+        return None
+
+
+def shelf_hold_counts(page):
+    """(holds, limit or None) from the open shelf, or None when unreadable.
+
+    The shelf summary shows a Holds count (all formats). The limit comes from
+    a "N of M holds" card text when the page shows one.
+    """
+    count = _shelf_nav_count(page, 'holds')
+    if count is None:
+        try:
+            count = int(page.locator('.title-list-tiles .title-tile.data-tile-class_hold').count())
+        except Exception:
+            return None
+    limit = None
+    try:
+        counts = parse_hold_counts(page.locator('body').inner_text(timeout=2000))
+        if counts:
+            limit = counts[1]
+            count = max(count, counts[0])
+    except Exception:
+        pass
+    return count, limit
+
+
+def circ_hold_counts(page):
+    """Hold counts shown on the open hold sheet, or None when not readable."""
+    try:
+        spoken = page.locator('.library-card-spoken-counts')
+        texts = []
+        for i in range(min(spoken.count(), 6)):
+            try:
+                texts.append(spoken.nth(i).inner_text(timeout=1000))
+            except Exception:
+                continue
+        counts = parse_hold_counts(' '.join(texts))
+        if counts:
+            return counts
+        return parse_hold_counts(page.locator('body').inner_text(timeout=2000))
+    except Exception:
+        return None
+
+
+def loan_limit_from_config(cfg=None):
+    cfg = config if cfg is None else cfg
+    try:
+        value = int((cfg or {}).get('LIBBY_LOAN_LIMIT') or DEFAULT_LOAN_LIMIT)
+    except (TypeError, ValueError, AttributeError):
+        value = DEFAULT_LOAN_LIMIT
+    return value if value > 0 else DEFAULT_LOAN_LIMIT
+
+
+def circ_loan_counts(page):
+    """Loan counts shown on the open borrow sheet, or None when not readable."""
+    try:
+        spoken = page.locator('.library-card-spoken-counts')
+        texts = []
+        for i in range(min(spoken.count(), 6)):
+            try:
+                texts.append(spoken.nth(i).inner_text(timeout=1000))
+            except Exception:
+                continue
+        counts = parse_loan_counts(' '.join(texts))
+        if counts:
+            return counts
+        return parse_loan_counts(page.locator('body').inner_text(timeout=2000))
+    except Exception:
+        return None
+
+
+def count_shelf_loans(page):
+    """Number of loans (any format) on the open shelf, or None when unreadable."""
+    try:
+        return int(page.locator('.title-list-tiles .title-tile.data-tile-class_loan').count())
+    except Exception:
+        return None
+
+
+def circ_error_visible(page):
+    try:
+        text = normalize_text(page.locator('body').inner_text(timeout=2000)).lower()
+    except Exception:
+        return False
+    return any(phrase in text for phrase in CIRC_ERROR_PHRASES)
+
+
+def _first_visible(page, selectors):
+    for selector in selectors:
+        try:
+            loc = page.locator(selector)
+            if loc.count() and loc.first.is_visible():
+                return loc.first
+        except Exception:
+            continue
+    return None
+
+
+def _settle(page):
+    try:
+        page.wait_for_load_state('networkidle', timeout=PLAYWRIGHT_TIMEOUT_MS)
+    except PlaywrightTimeoutError:
+        pass
+    except Exception as e:
+        if is_closed_target_error(e):
+            raise
+    time.sleep(2)
+
+
+def _confirm_circ_action(page, verb, loan_limit=None, max_continue=3, max_try_again=2,
+                         max_setup_waits=240, hold_guard=None):
+    """Finish Libby's borrow/hold sheet. Returns CIRC_CONFIRMED, CIRC_NO_CONFIRM or CIRC_LOAN_CAP.
+
+    Clicks through the partner-library "Checking" screen (Continue) and
+    Libby's "Something didn't work" screen (Try Again) on the way to
+    button.circ-confirm-button. For a borrow, the card's loan count on the
+    sheet is checked first; at the limit nothing is confirmed.
+    """
+    confirm = page.locator('button.circ-confirm-button')
+    continues = 0
+    retries = 0
+    setup_waits = 0
+    deadline = time.time() + PLAYWRIGHT_TIMEOUT_MS / 1000.0
+    while time.time() < deadline:
+        try:
+            if confirm.count() and confirm.first.is_visible():
+                if verb == 'borrow':
+                    counts = circ_loan_counts(page)
+                    limit = loan_limit or (counts[1] if counts else None) or loan_limit_from_config()
+                    reserve = reserve_loans_from_config()
+                    if counts:
+                        print(f"  Loans on the card: {counts[0]} of {counts[1]}.")
+                    if counts and counts[0] >= min(limit, counts[1]) - reserve:
+                        print(f"  Loan limit reached for automatic borrows ({counts[0]} of {counts[1]}, "
+                              f"{reserve} kept free); not borrowing.")
+                        return CIRC_LOAN_CAP
+                if verb == 'hold' and hold_guard is not None:
+                    counts = circ_hold_counts(page)
+                    if counts:
+                        print(f"  Holds on the card: {counts[0]} of {counts[1]}.")
+                        if counts[0] >= counts[1] - reserve_holds_from_config():
+                            print("  Placing this hold would use the reserved hold slot; not placing it.")
+                            return CIRC_HOLD_RESERVED
+                print(f"Confirming {verb}...")
+                confirm.first.scroll_into_view_if_needed()
+                confirm.first.click(timeout=PLAYWRIGHT_TIMEOUT_MS)
+                _settle(page)
+                return CIRC_CONFIRMED
+        except Exception as e:
+            if is_closed_target_error(e):
+                raise
+        partner = _first_visible(page, PARTNER_CONTINUE_SELECTORS)
+        if partner is not None and continues < max_continue:
+            continues += 1
+            print(f"  Partner-library 'Checking' screen; clicking Continue ({continues}).")
+            try:
+                partner.click(timeout=PLAYWRIGHT_TIMEOUT_MS)
+            except Exception as e:
+                if is_closed_target_error(e):
+                    raise
+                print(f"  Continue click failed: {e}")
+            _settle(page)
+            deadline = time.time() + PLAYWRIGHT_TIMEOUT_MS / 1000.0
+            continue
+        try_again = _first_visible(page, CIRC_TRY_AGAIN_SELECTORS)
+        if try_again is not None and retries < max_try_again:
+            retries += 1
+            print(f"  Libby said something didn't work; clicking Try Again ({retries}/{max_try_again}).")
+            try:
+                try_again.click(timeout=PLAYWRIGHT_TIMEOUT_MS)
+            except Exception as e:
+                if is_closed_target_error(e):
+                    raise
+            _settle(page)
+            deadline = time.time() + PLAYWRIGHT_TIMEOUT_MS / 1000.0
+            continue
+        if setup_waits < max_setup_waits and circ_setup_in_progress(page):
+            # After Continue, Libby creates the partner card ("Setting up your
+            # access at CW MARS…"); that takes longer than one timeout.
+            setup_waits += 1
+            if setup_waits == 1:
+                print("  Libby is setting up access at the partner library; waiting...")
+            deadline = max(deadline, time.time() + 5)
+        time.sleep(0.5)
+    print(f"  (No {verb} confirm button appeared.)")
+    return CIRC_NO_CONFIRM
+
+
+def circ_setup_in_progress(page):
+    try:
+        text = normalize_text(page.locator('body').inner_text(timeout=2000)).lower()
+    except Exception:
+        return False
+    return 'setting up your access' in text
+
+
+def retry_after_circ_error(page, verb, attempts_left):
+    """On Libby's error screen, click Try Again and confirm again. True when retried."""
+    if attempts_left <= 0 or not circ_error_visible(page):
+        return False
+    try_again = _first_visible(page, CIRC_TRY_AGAIN_SELECTORS)
+    if try_again is None:
+        return False
+    print(f"  Libby said something didn't work after the {verb}; clicking Try Again.")
+    try:
+        try_again.click(timeout=PLAYWRIGHT_TIMEOUT_MS)
+    except Exception as e:
+        if is_closed_target_error(e):
+            raise
+        return False
+    _settle(page)
+    _confirm_circ_action(page, verb)
+    return True
+
+
+# A search page is not readable until the spinner is gone and a results
+# container (or Libby's own no-results copy) is up. Shelf/home tiles do not count.
+SEARCH_LOADING_SELECTORS = (
+    '.loading-spinner',  # LIVE TEST
+    '.spinner',  # LIVE TEST
+    '[class*="spinner"]',  # LIVE TEST
+    '[aria-busy="true"]',  # LIVE TEST
+    '.shibui-loading',  # LIVE TEST
+)
+SEARCH_NO_RESULTS_PHRASES = (
+    'no results',
+    'no titles',
+    'no matches',
+    "couldn't find",
+    'could not find',
+    '0 results',
+    '0 titles',
+)
+_cached_library_key = ''
+
+
+class LibraryKeyError(Exception):
+    """Raised once when catalog search cannot start because the library slug is unknown."""
+
+
+_LIBRARY_NAME_STOP = {
+    'public', 'library', 'libraries', 'system', 'of', 'the', 'and', 'district',
+}
+
+
+def library_key_from_locations(url='', hrefs=()):
+    """Pull a Libby library slug out of a URL or anchor hrefs.
+
+    Matches ``/library/<key>``, ``/search/<key>/search/...``, and
+    ``libbyapp.com/<key>/shelf``.
+    """
+    sources = [url or '']
+    sources.extend(hrefs or [])
+    for raw in sources:
+        if not raw:
+            continue
+        match = re.search(r'/library/([A-Za-z0-9_-]+)(?:/|$|\?)', raw)
+        if match and match.group(1) not in ('search', 'shelf'):
+            return match.group(1)
+        match = re.search(r'/search/([^/?#]+)/search/', raw)
+        if match and not match.group(1).startswith('query-'):
+            return match.group(1)
+        match = re.search(
+            r'libbyapp\.com/([A-Za-z0-9_-]+)/(?:shelf|loans|holds|search)(?:/|$|\?)',
+            raw,
+        )
+        if match and match.group(1) not in ('search', 'shelf', 'login', 'user'):
+            return match.group(1)
+    return ''
+
+
+def library_key_from_storage_dump(dump):
+    """Read a library slug from a localStorage JSON object or string."""
+    if dump is None:
+        return ''
+    if isinstance(dump, dict):
+        for field in ('preferredKey', 'LIBBY_LIBRARY_KEY', 'libraryKey', 'activeKey', 'baseKey'):
+            value = dump.get(field)
+            if isinstance(value, str) and re.fullmatch(r'[A-Za-z0-9_-]{2,40}', value.strip()):
+                return value.strip()
+        try:
+            blob = json.dumps(dump)
+        except TypeError:
+            blob = str(dump)
+    else:
+        blob = str(dump)
+    for pattern in (
+        r'/library/([A-Za-z0-9_-]+)',
+        r'"preferredKey"\s*:\s*"([A-Za-z0-9_-]+)"',
+        r'"baseKey"\s*:\s*"([A-Za-z0-9_-]+)"',
+        r'/search/([A-Za-z0-9_-]+)/search/',
+    ):
+        match = re.search(pattern, blob)
+        if match and not match.group(1).startswith('query-'):
+            return match.group(1)
+    return ''
+
+
+def library_key_candidates(name):
+    """Slug guesses for a library display name. Initials (``bpl``) come first."""
+    words = re.findall(r'[a-z0-9]+', (name or '').lower())
+    found = []
+
+    def add(value):
+        value = re.sub(r'[^a-z0-9]', '', value or '')
+        if len(value) >= 2 and value not in found:
+            found.append(value)
+
+    raw = (name or '').strip().lower()
+    if re.fullmatch(r'[a-z0-9_-]{2,40}', raw):
+        add(raw)
+    if words:
+        add(''.join(word[0] for word in words))
+    core = [word for word in words if word not in _LIBRARY_NAME_STOP]
+    if core:
+        add(''.join(core))
+        add(core[0])
+        if len(core) >= 2:
+            add(''.join(core[:2]))
+    if words:
+        add(''.join(words))
+    return found
+
+
+def library_names_match(requested, returned):
+    """True when two library names refer to the same system."""
+    def tokens(value):
+        return [
+            word for word in re.findall(r'[a-z0-9]+', (value or '').lower())
+            if word not in _LIBRARY_NAME_STOP
+        ]
+
+    left, right = tokens(requested), tokens(returned)
+    if not left or not right:
+        return False
+
+    def covered(source, dest):
+        return all(any(item == other or item in other or other in item for other in dest) for item in source)
+
+    return covered(left, right) or covered(right, left)
+
+
+def build_libby_search_url(query, library_key='', audiobook_only=True):
+    """Libby catalog URL: ``/search/<key>/search/query-<q>/format-audiobook/page-1``.
+
+    Raises LibraryKeyError when ``library_key`` is missing. A keyless URL is
+    what made Libby show "trouble fetching details about this library".
+    LIVE TEST: the format-audiobook path segment.
+    """
+    key = (library_key or '').strip().strip('/')
+    if not key:
+        raise LibraryKeyError(
+            'Refusing to open a Libby search URL without a library key. '
+            'Set LIBBY_LIBRARY_KEY in libby_config.json '
+            '(the slug in https://libbyapp.com/library/<key>).'
+        )
+    text = normalize_text(query) or str(query or '').strip()
+    encoded = urllib.parse.quote(text, safe='')
+    filt = ['format-audiobook'] if audiobook_only else []
+    segments = ['search', urllib.parse.quote(key, safe=''), 'search', 'query-' + encoded, *filt, 'page-1']
+    return 'https://libbyapp.com/' + '/'.join(segments)
+
+
+def _thunder_get(url):
+    response = http_get(
+        url,
+        headers={'Accept': 'application/json', 'User-Agent': 'libby-goodreads-sync'},
+        timeout=(10, 20),
+        deadline_s=60,
+        retries=1,
+    )
+    try:
+        body = response.json()
+    except Exception:
+        body = None
+    return response.status_code, body
+
+
+def lookup_library_key(library_name, get=None):
+    """Resolve OverDrive ``preferredKey`` from a library display name.
+
+    Tries ``GET /v2/libraries?query=<name>`` and then
+    ``GET /v2/libraries/<candidate>`` (``boston`` resolves to preferredKey ``bpl``).
+    ``get`` is ``callable(url) -> (status, json)`` for tests.
+    """
+    name = (library_name or '').strip()
+    if not name:
+        return ''
+    getter = get or _thunder_get
+    query_url = (
+        'https://thunder.api.overdrive.com/v2/libraries?'
+        + urllib.parse.urlencode({'query': name, 'perPage': 20})
+    )
+    try:
+        status, payload = getter(query_url)
+    except Exception:
+        status, payload = 0, None
+    if status == 200 and isinstance(payload, dict):
+        for item in payload.get('items') or []:
+            key = (item.get('preferredKey') or item.get('id') or '').strip()
+            if key and library_names_match(name, item.get('name') or ''):
+                return key
+    slug = name.strip().lower()
+    direct_candidates = []
+    if re.fullmatch(r'[a-z0-9_-]{2,40}', slug):
+        direct_candidates.append(slug)
+    for candidate in direct_candidates + library_key_candidates(name):
+        url = 'https://thunder.api.overdrive.com/v2/libraries/' + urllib.parse.quote(candidate, safe='')
+        try:
+            status, payload = getter(url)
+        except Exception:
+            continue
+        if status != 200 or not isinstance(payload, dict):
+            continue
+        key = (payload.get('preferredKey') or payload.get('id') or '').strip()
+        got_name = payload.get('name') or ''
+        if not key:
+            continue
+        if key.lower() == candidate.lower() and slug == candidate:
+            return key
+        if library_names_match(name, got_name):
+            return key
+    return ''
+
+
+def classify_thunder_media(items, title, author=''):
+    """``available``, ``hold``, ``not_owned``, or ``unknown`` from thunder media items.
+
+    Only an audiobook whose title and author match counts. A miss in the
+    result list is ``unknown`` (search again in Libby), not proof the library
+    lacks the title. ``isOwned`` false on the matching audiobook is not carried.
+    """
+    rows = []
+    owned_items = []
+    for index, item in enumerate(items or []):
+        if not isinstance(item, dict):
+            continue
+        type_info = item.get('type') or {}
+        type_id = type_info.get('id') if isinstance(type_info, dict) else str(type_info or '')
+        if type_id and type_id != 'audiobook':
+            continue
+        creator = item.get('firstCreatorName') or ''
+        if not creator:
+            for person in item.get('creators') or []:
+                if (person.get('role') or '').lower() in ('author', 'aut'):
+                    creator = person.get('name') or ''
+                    break
+        rows.append({
+            'title': item.get('title') or '',
+            'author': creator,
+            'format': 'audiobook',
+            'index': index,
+        })
+        owned_items.append(item)
+    chosen, status = pick_audiobook_search_result(rows, title, author)
+    if status != 'match':
+        return 'unknown'
+    item = owned_items[chosen['index']]
+    if item.get('isOwned') is False:
+        return 'not_owned'
+    copies = item.get('availableCopies') or 0
+    if item.get('isAvailable') or copies:
+        return 'available'
+    if item.get('isOwned') or item.get('isHoldable'):
+        return 'hold'
+    return 'unknown'
+
+
+def thunder_audiobook_verdict(library_key, title, author='', get=None):
+    """Ask thunder whether this library owns the audiobook.
+
+    Returns ``(available|hold|not_owned|unknown, detail)``. Network and HTTP
+    failures are ``unknown`` so the Libby UI can still try.
+    """
+    key = (library_key or '').strip()
+    if not key:
+        return 'unknown', 'no library key'
+    getter = get or _thunder_get
+    query = normalize_text(f'{title} {author}') or (title or '')
+    url = (
+        'https://thunder.api.overdrive.com/v2/libraries/'
+        + urllib.parse.quote(key, safe='')
+        + '/media?'
+        + urllib.parse.urlencode({
+            'query': query,
+            'format': 'audiobook-overdrive,audiobook-mp3',
+            'perPage': 20,
+        })
+    )
+    try:
+        status, payload = getter(url)
+    except Exception as exc:
+        return 'unknown', f'thunder media lookup failed ({exc})'
+    if status != 200 or not isinstance(payload, dict):
+        return 'unknown', f'thunder media HTTP {status}'
+    kind = classify_thunder_media(payload.get('items') or [], title, author)
+    return kind, ''
+
+
+def set_cached_library_key(key):
+    global _cached_library_key
+    _cached_library_key = (key or '').strip()
+
+
+def current_library_key():
+    return _cached_library_key
+
+
+def detect_library_key_from_page(page):
+    """Library slug from the signed-in URL, links, or localStorage. LIVE TEST."""
+    hrefs = []
+    try:
+        anchors = page.locator('a[href*="/library/"], a[href*="/search/"]')
+        count = min(anchors.count(), 40)
+        for index in range(count):
+            hrefs.append(anchors.nth(index).get_attribute('href') or '')
+    except Exception:
+        pass
+    url = ''
+    try:
+        url = page.url or ''
+    except Exception:
+        url = ''
+    key = library_key_from_locations(url, hrefs)
+    if key:
+        return key
+    dump = None
+    try:
+        dump = page.evaluate(
+            """() => {
+                const out = {};
+                try {
+                    for (let i = 0; i < localStorage.length; i++) {
+                        const k = localStorage.key(i);
+                        const v = localStorage.getItem(k) || '';
+                        if (v.length > 4000) continue;
+                        if (/library|preferredKey|baseKey|activeKey/i.test(k)
+                            || /\\/library\\//.test(v) || /preferredKey/.test(v)) {
+                            out[k] = v;
+                        }
+                    }
+                } catch (e) {}
+                return out;
+            }"""
+        )
+    except Exception:
+        dump = None
+    return library_key_from_storage_dump(dump)
+
+
+def classify_search_readiness(spinner_visible=False, has_results_container=False,
+                              result_tile_count=0, visible_text='', ready_marker=None):
+    """``loading``, ``results``, ``no_results``, or ``not_ready``.
+
+    ``loading`` and ``not_ready`` are not a confirmed miss. Tiles only count
+    when they sit in the results container. The "Search Results" heading or a
+    "Page N of M" marker means the page has rendered, so a hidden spinner left
+    in the DOM does not hold it in ``loading``.
+    """
+    raw = str(visible_text or '')
+    text = re.sub(r'\s+', ' ', raw).strip().lower()
+    no_results = any(phrase in text for phrase in SEARCH_NO_RESULTS_PHRASES)
+    if ready_marker is None:
+        ready_marker = search_ready_marker_present(raw)
+    has_tiles = has_results_container and int(result_tile_count or 0) > 0
+    if spinner_visible and not (ready_marker and (has_tiles or no_results)):
+        return 'loading'
+    if has_tiles:
+        return 'results'
+    if no_results:
+        return 'no_results'
+    # An empty container with no explicit "no results" copy is still loading.
+    # Timing out on that must be retried, not stored as not_found.
+    return 'not_ready'
+
+
+def _search_result_scope(page):
+    """The search-results container only. Never the whole page (shelf/home tiles).
+
+    The title-list containers are only accepted on a /search/ route, because the
+    shelf uses the same classes.
+    """
+    on_search = _on_search_route(page)
+    for selector in LIBBY_SEARCH_RESULT_ROOT_SELECTORS:
+        if 'title-list' in selector and not on_search:
+            continue
+        loc = page.locator(selector).first
+        try:
+            if loc.count() and loc.is_visible():
+                return loc
+        except Exception:
+            continue
+    return None
+
+
+# Runs in the page. A spinner only counts when it is rendered with a nonzero
+# box, is not inside an aria-hidden subtree, and is not the mini-player's
+# playback spinner. Libby keeps hidden zero-size spinners in the DOM at all times.
+_VISIBLE_SPINNER_JS = """(selectors) => {
+  const seen = new Set();
+  for (const sel of selectors) {
+    for (const el of document.querySelectorAll(sel)) {
+      if (seen.has(el)) continue;
+      seen.add(el);
+      if (el.closest('[aria-hidden="true"]')) continue;
+      if (el.closest('[class*="mini-player"]')) continue;
+      const r = el.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) continue;
+      const cs = getComputedStyle(el);
+      if (cs.display === 'none' || cs.visibility === 'hidden' || Number(cs.opacity) === 0) continue;
+      return true;
+    }
+  }
+  return false;
+}"""
+
+
+def _search_spinner_visible(page):
+    """True only for a spinner that is actually on screen in the main area."""
+    try:
+        return bool(page.evaluate(_VISIBLE_SPINNER_JS, list(SEARCH_LOADING_SELECTORS)))
+    except Exception:
+        return False
+
+
+def _on_search_route(page):
+    try:
+        return '/search/' in (page.url or '')
+    except Exception:
+        return False
+
+
+SEARCH_READY_MARKER_RE = re.compile(r'(^|\n)\s*search results\s*(\n|$)|\bpage \d+ of \d+\b', re.I)
+
+
+def search_ready_marker_present(visible_text):
+    """Libby's "Search Results" heading or a "Page N of M" marker is on screen."""
+    return bool(SEARCH_READY_MARKER_RE.search(str(visible_text or '')))
+
+
+def read_search_readiness(page):
+    """Classify the open search page. Tiles outside the results container are ignored."""
+    scope = _search_result_scope(page)
+    spinner = _search_spinner_visible(page)
+    tile_count = 0
+    if scope is not None:
+        try:
+            tile_count = scope.locator('.title-tile').count()
+        except Exception:
+            tile_count = 0
+    visible = ''
+    try:
+        visible = page.locator('body').inner_text(timeout=1000)
+    except Exception:
+        visible = ''
+    return classify_search_readiness(
+        spinner_visible=spinner,
+        has_results_container=scope is not None,
+        result_tile_count=tile_count,
+        visible_text=visible,
+    )
+
+
+def wait_for_search_results(page, timeout_ms=None):
+    """Wait until results or an explicit no-results state. Never a loading page.
+
+    Returns ``results``, ``no_results``, or ``loading`` (timed out / still spinning).
+    """
+    timeout_ms = PLAYWRIGHT_TIMEOUT_MS if timeout_ms is None else timeout_ms
+    deadline = time.time() + (timeout_ms / 1000.0)
+    last = 'not_ready'
+    while True:
+        last = read_search_readiness(page)
+        if last in ('results', 'no_results'):
+            print(f"  Search page settled: {last}.")
+            return last
+        if time.time() >= deadline:
+            print(f"  Search page did not settle ({last}). Will retry this title later.")
+            save_snapshot(page, "search_still_loading")
+            return 'loading'
+        time.sleep(0.5)
+
+
+def discover_library_key(page):
+    """Library slug from the signed-in page, else the key resolved at startup."""
+    key = ''
+    try:
+        key = detect_library_key_from_page(page) or ''
+    except Exception:
+        key = ''
+    if key:
+        set_cached_library_key(key)
+    return current_library_key()
+
+
+def _tile_format(tile):
+    try:
+        class_attr = tile.get_attribute('class') or ''
+    except Exception:
+        class_attr = ''
+    if 'data-title-tile-format_audiobook' in class_attr:
+        return 'audiobook'
+    if 'data-title-tile-format_book' in class_attr or 'ebook' in class_attr:
+        return 'ebook'
+    try:
+        text = normalize_text(tile.inner_text()).lower()
+    except Exception:
+        text = ''
+    if 'audiobook' in text:
+        return 'audiobook'
+    if 'ebook' in text:
+        return 'ebook'
+    return 'unknown'
+
+
+def author_from_tile_label(label):
+    """Author from a tile link label like "Audiobook: Ringworld, by Larry Niven"."""
+    match = re.search(r',\s+by\s+(.+?)\s*$', normalize_text(label or ''))
+    return match.group(1).strip() if match else ''
+
+
+def collect_libby_search_entries(page, audiobook_filter_applied=False):
+    """Visible search-result tiles as {title, author, format, index}.
+
+    LIVE TEST: result tiles are expected to reuse .title-tile.
+    Tiles outside the search-results container are ignored.
+    """
+    scope = _search_result_scope(page)
+    if scope is None:
+        print("  No search-results container; not reading shelf or home tiles.")
+        return []
+    tiles = scope.locator('.title-tile')
+    entries = []
+    try:
+        count = tiles.count()
+    except Exception:
+        count = 0
+    print(f"  Search tiles visible: {count}")
+    for i in range(count):
+        tile = tiles.nth(i)
+        try:
+            if not tile.is_visible():
+                continue
+        except Exception:
+            continue
+        title_text = ''
+        try:
+            title_el = tile.locator('.title-tile-title').first
+            if title_el.count():
+                title_text = normalize_text(title_el.text_content())
+        except Exception:
+            pass
+        author_text = ''
+        # .title-tile-author is aria-hidden (data-access="visual"), so read its
+        # text without a visibility check. The action link's aria-label
+        # ("Audiobook: <title>, by <author>") is the fallback.
+        for selector in ('.title-tile-author', '.title-tile-creator'):
+            try:
+                element = tile.locator(selector).first
+                if element.count():
+                    candidate = normalize_text(element.text_content())
+                    if candidate:
+                        author_text = candidate
+                        break
+            except Exception:
+                continue
+        if not author_text:
+            try:
+                link = tile.locator('a.title-tile-action').first
+                if link.count():
+                    author_text = author_from_tile_label(link.get_attribute('aria-label') or '')
+            except Exception:
+                pass
+        fmt = _tile_format(tile)
+        if fmt == 'unknown' and audiobook_filter_applied:
+            fmt = 'audiobook'
+        if not title_text:
+            continue
+        entries.append({
+            'title': title_text,
+            'author': author_text,
+            'format': fmt,
+            'index': i,
+            'title_id': extract_title_id_from_tile(tile) or '',
+        })
+    return entries
+
+
+def collect_title_action_labels(page):
+    """Visible button/link labels and the action-region text. LIVE TEST selectors."""
+    root = None
+    for selector in LIBBY_ACTION_REGION_SELECTORS:
+        loc = page.locator(selector).first
+        try:
+            if loc.count() and loc.is_visible():
+                root = loc
+                break
+        except Exception:
+            continue
+    scope = root if root is not None else page.locator('body')
+    labels = []
+    try:
+        controls = scope.locator('button, a')
+        count = min(controls.count(), 40)
+        for i in range(count):
+            element = controls.nth(i)
+            try:
+                if not element.is_visible():
+                    continue
+                text = normalize_text(element.inner_text())
+                if text and text not in labels:
+                    labels.append(text)
+            except Exception:
+                continue
+    except Exception as e:
+        print(f"  Could not read title actions: {e}")
+    body = ''
+    try:
+        body = normalize_text(scope.inner_text())
+    except Exception:
+        pass
+    for selector, fallback in (
+        ('a[href*="/hold"]', 'Place Hold'),  # LIVE TEST
+        ('a[href*="/borrow"]', 'Borrow'),  # LIVE TEST
+        ('a[href*="/return"]', 'Return Title'),  # LIVE TEST
+    ):
+        try:
+            loc = scope.locator(selector)
+            if loc.count() and loc.first.is_visible():
+                text = normalize_text(loc.first.inner_text()) or fallback
+                if text not in labels:
+                    labels.append(text)
+        except Exception:
+            continue
+    return labels, body
+
+
+def collect_tile_action_labels(tile):
+    """Visible button/link labels in one search-result tile, plus its status text.
+
+    The status is the tile's .title-status aria-label, e.g. "Title Status:
+    Available to borrow" or "Title Status: Wait list, ~2 weeks".
+    """
+    labels = []
+    try:
+        controls = tile.locator('button, a')
+        for i in range(min(controls.count(), 40)):
+            element = controls.nth(i)
+            try:
+                if not element.is_visible():
+                    continue
+                text = normalize_text(element.inner_text())
+                if text and len(text) <= 40 and text not in labels:
+                    labels.append(text)
+            except Exception:
+                continue
+    except Exception as e:
+        print(f"  Could not read tile actions: {e}")
+    status = ''
+    try:
+        status_el = tile.locator('.title-status').first
+        if status_el.count():
+            status = normalize_text(status_el.get_attribute('aria-label') or '')
+    except Exception:
+        pass
+    return labels, status
+
+
+def wait_for_tile_actions(tile, timeout_s=20):
+    """Tile labels once Libby has finished "Scanning for availability...".
+
+    A fresh result tile shows that status with no Borrow / Place Hold /
+    Notify Me button for a moment. Waits until the tile classifies as
+    something other than unknown, or the timeout passes.
+    """
+    deadline = time.time() + timeout_s
+    labels, status = collect_tile_action_labels(tile)
+    while time.time() < deadline:
+        scanning = 'scanning' in (status or '').lower()
+        if not scanning and classify_libby_title_actions(labels, status) != HOLD_UNKNOWN:
+            break
+        time.sleep(0.5)
+        labels, status = collect_tile_action_labels(tile)
+    return labels, status
+
+
+def open_libby_search(page, query=None, library_key=None):
+    """Open catalog search, preferably by URL so a results page does not hide the box.
+
+    LIVE TEST: search route ``/search/<library>/search/query-<q>/format-audiobook/page-1``.
+    Falls back to the shelf, then the search field, when the URL does not settle.
+    """
+    key = library_key if library_key is not None else discover_library_key(page)
+    key = (key or '').strip()
+    if query and not key:
+        print(
+            'Libby library key is missing, so this search URL was not opened. '
+            'Set LIBBY_LIBRARY_KEY to the slug in https://libbyapp.com/library/<key>.'
+        )
+        return False
+    if query:
+        url = build_libby_search_url(query, library_key=key, audiobook_only=True)
+        print(f"Opening Libby search: {url}")
+        try:
+            page.goto(url, wait_until='domcontentloaded', timeout=PLAYWRIGHT_TIMEOUT_MS)
+        except Exception as e:
+            print(f"  Search URL did not load ({e}). Falling back to the shelf search field.")
+        else:
+            try:
+                page.wait_for_load_state('networkidle', timeout=PLAYWRIGHT_TIMEOUT_MS)
+            except PlaywrightTimeoutError:
+                pass
+            time.sleep(1)
+            save_debug_screenshot(page, "search_opened.png")
+            return True
+    print("Opening Libby search from the shelf...")
+    # A results page often has no search field. Go back to the shelf first.
+    navigate_to_shelf(page)
+    clicked = _click_first_visible_selector(page, LIBBY_SEARCH_OPEN_SELECTORS)
+    if not clicked:
+        print("  Search button not found, and there is no library key for a search URL.")
+        return False
+    try:
+        page.wait_for_load_state('networkidle', timeout=PLAYWRIGHT_TIMEOUT_MS)
+    except PlaywrightTimeoutError:
+        pass
+    time.sleep(1)
+    save_debug_screenshot(page, "search_opened.png")
+    return True
+
+
+def submit_libby_search(page, query):
+    """Fill the catalog search box and submit. LIVE TEST: input selector.
+
+    Used only when a search URL was not available. Does not decide that the
+    library lacks the title.
+    """
+    print(f"Searching Libby for '{query}'...")
+    for selector in LIBBY_SEARCH_INPUT_SELECTORS:
+        loc = page.locator(selector)
+        try:
+            if loc.count() == 0 or not loc.first.is_visible():
+                continue
+            loc.first.fill(query, timeout=PLAYWRIGHT_TIMEOUT_MS)
+            loc.first.press('Enter')
+            try:
+                page.wait_for_load_state('networkidle', timeout=PLAYWRIGHT_TIMEOUT_MS)
+            except PlaywrightTimeoutError:
+                pass
+            time.sleep(1)
+            save_debug_screenshot(page, "search_results.png")
+            return True
+        except Exception:
+            continue
+    print("  LIVE TEST: Libby search input was not found.")
+    return False
+
+
+def _apply_audiobook_filter(page):
+    """Click an Audiobook format chip when one is visible. LIVE TEST."""
+    clicked = _click_first_visible_selector(page, LIBBY_AUDIOBOOK_FILTER_SELECTORS)
+    if not clicked:
+        print("  No audiobook filter chip found. Filtering by tile format instead.")
+        return False
+    print(f"  Audiobook filter clicked ({clicked}).")
+    try:
+        page.wait_for_load_state('networkidle', timeout=PLAYWRIGHT_TIMEOUT_MS)
+    except PlaywrightTimeoutError:
+        pass
+    time.sleep(2)
+    return True
+
+
+def _open_search_result(page, index):
+    """Open search result ``index``. LIVE TEST: a.title-tile-action inside the result."""
+    scope = _search_result_scope(page)
+    if scope is None:
+        print("  No search-results container; not opening a shelf tile.")
+        return False
+    tile = scope.locator('.title-tile').nth(index)
+    link = tile.locator('a.title-tile-action')
+    try:
+        if link.count() and link.first.is_visible():
+            link.first.click(timeout=PLAYWRIGHT_TIMEOUT_MS)
+        else:
+            tile.click(timeout=PLAYWRIGHT_TIMEOUT_MS)
+    except Exception as e:
+        print(f"  Could not open search result {index}: {e}")
+        return False
+    try:
+        page.wait_for_load_state('networkidle', timeout=PLAYWRIGHT_TIMEOUT_MS)
+    except PlaywrightTimeoutError:
+        pass
+    time.sleep(2)
+    save_snapshot(page, "title_before_hold")
+    return True
+
+
+def borrow_audiobook_from_title_page(page, title, scope=None):
+    """Borrow an audiobook that is available now on the open title page.
+
+    LIVE TEST: the Borrow control on the title page (not the shelf hold tile).
+    Uses the same circ-confirm-button as borrow_audiobook_hold. Returns True
+    when Libby shows the post-borrow success page or a matching loan tile,
+    CIRC_LOAN_CAP when the card is at its loan limit (nothing borrowed), and
+    False otherwise.
+    """
+    print(f"Available now — borrowing '{title}' instead of placing a hold...")
+    clicked = _click_first_visible_selector(scope if scope is not None else page, LIBBY_TITLE_BORROW_SELECTORS)
+    if not clicked:
+        print(f"  No Borrow control on the title page for '{title}'.")
+        save_snapshot(page, "borrow_control_missing")
+        return False
+    try:
+        page.wait_for_load_state('networkidle', timeout=PLAYWRIGHT_TIMEOUT_MS)
+    except PlaywrightTimeoutError:
+        pass
+    time.sleep(2)
+    save_snapshot(page, "after_title_borrow_click")
+    confirmed = _confirm_circ_action(page, 'borrow')
+    if confirmed == CIRC_LOAN_CAP:
+        save_snapshot(page, "borrow_loan_cap")
+        return CIRC_LOAN_CAP
+
+    print("Waiting for borrow to complete...")
+    wait_sec = min(45, PLAYWRIGHT_TIMEOUT_MS / 1000.0)
+    deadline = time.time() + wait_sec
+    retries_left = 2
+    while time.time() < deadline:
+        if retry_after_circ_error(page, 'borrow', retries_left):
+            retries_left -= 1
+            deadline = time.time() + wait_sec
+            continue
+        if borrow_success_visible(page, title):
+            print(f"Borrow succeeded: '{title}' (Open Audiobook on success page).")
+            save_snapshot(page, "after_borrow_loan")
+            return True
+        loans = audiobook_loan_tiles(page).all()
+        for loan_tile in loans:
+            try:
+                title_el = loan_tile.locator('.title-tile-title').first
+                loan_title = normalize_text(title_el.text_content()) if title_el else ''
+                if title_matches(title, loan_title):
+                    print(f"Borrow succeeded: '{loan_title}' is on your loans shelf.")
+                    save_snapshot(page, "after_borrow_loan")
+                    return True
+            except Exception:
+                continue
+        time.sleep(0.5)
+    print(f"Timed out waiting for '{title}' borrow to complete.")
+    save_snapshot(page, "borrow_timeout")
+    return False
+
+
+def _hold_placed_now(page, tile=None):
+    if tile is not None:
+        try:
+            t_labels, t_status = collect_tile_action_labels(tile)
+            if classify_libby_title_actions(t_labels, t_status) == HOLD_ALREADY_ON_HOLD:
+                return True
+        except Exception:
+            pass
+    labels, body = collect_title_action_labels(page)
+    if classify_libby_title_actions(labels, body) == HOLD_ALREADY_ON_HOLD:
+        return True
+    try:
+        body = normalize_text(page.locator('body').inner_text(timeout=2000))
+    except Exception:
+        pass
+    text = body.lower()
+    return any(phrase in text for phrase in (
+        'hold placed',
+        'on the wait list',
+        'on the waiting list',
+        "you're number",
+        'you are number',
+    ))
+
+
+def _run_one_search(page, query):
+    """Open one query and wait until the results page has actually settled.
+
+    Returns ``(readiness, audiobook_filter_applied)``. ``readiness`` is
+    ``results``, ``no_results``, or ``loading``. ``loading`` means retry
+    later; it is not evidence the library does not own the title.
+    The format chip is only clicked after the spinner is gone, so it cannot
+    be confused with a still-loading results page.
+    """
+    key = discover_library_key(page)
+    if not open_libby_search(page, query=query, library_key=key):
+        return 'loading', False
+    readiness = wait_for_search_results(page)
+    if readiness != 'results':
+        return readiness, False
+    # The format chip is a toggle whose state is hard to read, so it is not
+    # clicked. Result tiles carry data-title-tile-format_audiobook, which is
+    # what pick_audiobook_search_result filters on.
+    return readiness, False
+
+
+def _search_and_open_audiobook(page, title, author):
+    """Search, keep audiobook hits only, open the disambiguated result.
+
+    Returns (entry, status). A page that is still loading is ``failed``
+    (retry next run), not ``not_found``.
+    """
+    queries = []
+    full = normalize_text(f"{title} {author}")
+    if full:
+        queries.append(full)
+    title_only = normalize_text(title)
+    if title_only and title_only not in queries:
+        queries.append(title_only)
+
+    last_status = HOLD_NOT_FOUND
+    for query in queries:
+        readiness, filtered = _run_one_search(page, query)
+        if readiness == 'loading':
+            print(f"  Search for '{query}' did not finish loading. Not recording not_found.")
+            return None, HOLD_FAILED
+        if readiness == 'no_results':
+            print(f"  Libby reported no results for '{query}'.")
+            last_status = HOLD_NOT_FOUND
+            continue
+        scope = _search_result_scope(page)
+        if scope is None:
+            print("  Results container missing after the page settled. Will retry.")
+            return None, HOLD_FAILED
+        entries = collect_libby_search_entries(page, audiobook_filter_applied=filtered)
+        override, source = resolve_edition_override(title, author)
+        forced = [e for e in entries if override and str(e.get('title_id') or '') == override
+                  and (e.get('format') or '') == 'audiobook']
+        if forced:
+            chosen, status = forced[0], 'match'
+            print(f"  Edition override ({source}): using OverDrive id {override}.")
+        else:
+            if override:
+                print(f"  Edition override ({source}) {override} is not among these results. Matching normally.")
+            chosen, status = pick_audiobook_search_result(entries, title, author)
+        if status == HOLD_AMBIGUOUS and author:
+            editions = matching_audiobook_editions(entries, title, author)
+            print(f"  {len(editions)} audiobook editions matched '{query}'. Applying the edition policy.")
+            return [
+                dict(e, _tile=scope.locator('.title-tile').nth(e['index']), _query=query)
+                for e in editions
+            ], HOLD_MULTIPLE
+        if status == HOLD_AMBIGUOUS:
+            print(f"  More than one audiobook matched '{query}' and there is no author to check. Not guessing.")
+            return None, HOLD_AMBIGUOUS
+        if status != 'match':
+            print(f"  No audiobook match for '{query}' ({status}).")
+            last_status = status
+            continue
+        print(f"  Matched audiobook '{chosen.get('title')}' by {chosen.get('author') or '(unknown author)'}.")
+        chosen = dict(chosen)
+        chosen['_tile'] = scope.locator('.title-tile').nth(chosen['index'])
+        return chosen, 'match'
+    return None, last_status
+
+
+def place_audiobook_hold(page, title, author='', allow_borrow=True, hold_guard=None):
+    """Search Libby for an audiobook and place a hold.
+
+    ``author`` disambiguates. Only audiobook-format results are eligible.
+    There is no operator prompt and no opt-in flag. Available now borrows
+    immediately. A carried but unavailable audiobook gets Place Hold
+    immediately. Libby's own circ-confirm-button is still clicked, because
+    that is how the site finishes Borrow and Place Hold.
+
+    Handled cases, returned in ``status``:
+    * ``placed`` — Place Hold was confirmed.
+    * ``already_on_hold`` / ``already_borrowed`` — nothing clicked.
+    * ``not_owned`` — the library does not offer this audiobook.
+    * ``borrowed`` — the copy was available now, so Borrow was confirmed
+      instead of a hold. The success page is left open.
+    * ``available_now`` — Borrow was the right action but did not complete.
+    * ``deferred_loan_cap`` — available now, but the card is at its loan
+      limit (or ``allow_borrow`` is False), so nothing was borrowed.
+    * ``deferred_hold_reserved`` — placing the hold would use the hold slot
+      kept free (``hold_guard``), so no hold was placed.
+
+    ``hold_guard`` is a callable returning True when a new hold may be placed.
+    It is checked just before Place Hold is clicked.
+    * ``not_found`` / ``ambiguous`` / ``failed`` / ``unknown``.
+
+    LIVE TEST: search, filter, and title-page selectors. See the
+    LIBBY_*_SELECTORS constants above.
+    """
+    print(f"Placing an audiobook hold for '{title}'" + (f" by {author}" if author else "") + "...")
+    library_key = current_library_key()
+    if library_key:
+        kind, _detail = thunder_audiobook_verdict(library_key, title, author)
+        if kind == 'not_owned':
+            print(f"  OverDrive says '{library_key}' does not own an audiobook of '{title}'.")
+            return hold_result(
+                HOLD_NOT_OWNED, title, author,
+                'thunder: library does not own this audiobook',
+            )
+        if kind in ('available', 'hold'):
+            print(f"  OverDrive catalog: audiobook is {kind}. Libby will borrow or place the hold.")
+    chosen, status = _search_and_open_audiobook(page, title, author)
+    if status == HOLD_MULTIPLE:
+        return _handle_multiple_editions(
+            page, title, author, chosen, allow_borrow=allow_borrow, hold_guard=hold_guard,
+        )
+    if status == HOLD_NOT_FOUND:
+        # The search settled (results or Libby's own "No results") and no
+        # audiobook tile matched. That is a confirmed "not carried", so the
+        # 30-day recheck applies. A search that never settled is HOLD_FAILED.
+        print(f"  No audiobook edition of '{title}' in this library's catalog.")
+        return hold_result(
+            HOLD_NOT_OWNED, title, author,
+            'search settled with no matching audiobook',
+        )
+    if status != 'match':
+        detail = {
+            HOLD_NOT_FOUND: 'No audiobook edition matched that title and author.',
+            HOLD_AMBIGUOUS: 'More than one audiobook matched; not placing a hold.',
+            HOLD_FAILED: 'Libby search could not be driven.',
+        }.get(status, '')
+        return hold_result(status, title, author, detail)
+
+    matched_title = chosen.get('title') or title
+    matched_author = chosen.get('author') or author
+    tile = chosen.get('_tile')
+    if tile is not None:
+        labels, body = wait_for_tile_actions(tile)
+    else:
+        labels, body = collect_title_action_labels(page)
+    action = classify_libby_title_actions(labels, body)
+    click_scope = tile if tile is not None else page
+    print(f"  Title actions classified as {action}. Labels: {labels}")
+
+    if action == HOLD_ALREADY_ON_HOLD:
+        print(f"  '{matched_title}' is already on hold.")
+        return hold_result(HOLD_ALREADY_ON_HOLD, matched_title, matched_author, body[:240])
+    if action == HOLD_ALREADY_BORROWED:
+        print(f"  '{matched_title}' is already borrowed.")
+        return hold_result(HOLD_ALREADY_BORROWED, matched_title, matched_author, body[:240])
+    if action == HOLD_NOT_OWNED:
+        print(f"  '{matched_title}' is not available from this library.")
+        return hold_result(HOLD_NOT_OWNED, matched_title, matched_author, body[:240])
+    if action == HOLD_AVAILABLE_NOW:
+        if not allow_borrow:
+            print(f"  '{matched_title}' is available now, but the loan limit is reached; deferring the borrow.")
+            return hold_result(
+                HOLD_DEFERRED, matched_title, matched_author,
+                'Available now; loan limit reached, borrow deferred.',
+            )
+        borrowed = borrow_audiobook_from_title_page(page, matched_title, scope=click_scope)
+        if borrowed == CIRC_LOAN_CAP:
+            return hold_result(
+                HOLD_DEFERRED, matched_title, matched_author,
+                'Available now; loan limit reached, borrow deferred.',
+            )
+        if borrowed:
+            return hold_result(
+                HOLD_BORROWED, matched_title, matched_author,
+                'Available now — borrowed instead of placing a hold.',
+            )
+        return hold_result(
+            HOLD_AVAILABLE_NOW, matched_title, matched_author,
+            'Available now, but Borrow did not complete.',
+        )
+    if action != HOLD_CAN_PLACE:
+        print(f"  Could not tell how to hold '{matched_title}' ({action}).")
+        save_snapshot(page, "hold_action_unknown")
+        return hold_result(HOLD_UNKNOWN, matched_title, matched_author, body[:240])
+
+    return _place_hold_on_tile(page, click_scope, tile, matched_title, matched_author, hold_guard)
+
+
+def _place_hold_on_tile(page, click_scope, tile, matched_title, matched_author, hold_guard=None):
+    """Click Place Hold in click_scope (a result tile or the title page) and confirm it.
+
+    Checks hold_guard first and again on the hold sheet. Returns a hold_result
+    with placed, deferred_hold_reserved, or failed.
+    """
+    if hold_guard is not None and not hold_guard():
+        print(f"  Not placing a hold on '{matched_title}': it would use the reserved hold slot.")
+        return hold_result(HOLD_DEFERRED_HOLDS, matched_title, matched_author, 'hold slot reserved')
+    print(f"Clicking Place Hold for '{matched_title}'...")
+    if not _click_first_visible_selector(click_scope, LIBBY_PLACE_HOLD_SELECTORS):
+        print(f"  Place Hold control was not clickable for '{matched_title}'.")
+        save_snapshot(page, "place_hold_missing")
+        return hold_result(HOLD_FAILED, matched_title, matched_author, 'Place Hold control not found.')
+    try:
+        page.wait_for_load_state('networkidle', timeout=PLAYWRIGHT_TIMEOUT_MS)
+    except PlaywrightTimeoutError:
+        pass
+    time.sleep(2)
+    save_snapshot(page, "after_place_hold_click")
+    confirmed = _confirm_circ_action(page, 'hold', hold_guard=hold_guard)
+    save_snapshot(page, "after_hold_confirm")
+    if confirmed == CIRC_HOLD_RESERVED:
+        return hold_result(HOLD_DEFERRED_HOLDS, matched_title, matched_author, 'hold slot reserved')
+
+    wait_sec = min(30, PLAYWRIGHT_TIMEOUT_MS / 1000.0)
+    deadline = time.time() + wait_sec
+    retries_left = 2
+    while time.time() < deadline:
+        if retry_after_circ_error(page, 'hold', retries_left):
+            retries_left -= 1
+            deadline = time.time() + wait_sec
+            continue
+        if _hold_placed_now(page, tile):
+            print(f"Hold placed: '{matched_title}'.")
+            return hold_result(HOLD_PLACED, matched_title, matched_author)
+        time.sleep(0.5)
+    print(f"Timed out waiting for the hold on '{matched_title}' to confirm.")
+    save_snapshot(page, "hold_timeout")
+    return hold_result(HOLD_FAILED, matched_title, matched_author, 'Hold confirmation timed out.')
+
+
+# LIVE TEST: Return on a loan tile or title page, and the overflow menu that
+# sometimes hides it. Confirmation is button.circ-confirm-button, same as borrow.
+LIBBY_RETURN_SELECTORS = (
+    'a[href*="/return"]',  # LIVE TEST — parallel to /borrow and /hold
+    'button:has-text("Return Title")',  # LIVE TEST
+    'a:has-text("Return Title")',  # LIVE TEST
+    'button:has-text("Return to Library")',  # LIVE TEST
+    'a:has-text("Return to Library")',  # LIVE TEST
+    'button:has-text("Return")',  # LIVE TEST
+    'a:has-text("Return")',  # LIVE TEST
+)
+LIBBY_LOAN_MENU_SELECTORS = (
+    'button[aria-label*="More"]',  # LIVE TEST
+    'button[aria-label*="Options"]',  # LIVE TEST
+    'button.title-tile-overflow',  # LIVE TEST
+)
+
+
+def _loan_entries(page):
+    """Audiobook loans on the shelf as {title, author, index, title_id}."""
+    titles, authors = collect_shelf_audiobook_loans(page)
+    tiles = audiobook_loan_tiles(page)
+    entries = []
+    for index, (title, author) in enumerate(zip(titles, authors)):
+        title_id = ''
+        try:
+            title_id = extract_title_id_from_tile(tiles.nth(index)) or ''
+        except Exception:
+            pass
+        entries.append({'title': title, 'author': author, 'index': index, 'title_id': title_id})
+    return entries
+
+
+def return_audiobook_loan(page, title, author='', media_id=None):
+    """Return one checked-out audiobook from the shelf.
+
+    Shelf, then the matching loan, then Return and the circ confirm button.
+    Returns True when Libby says the title was returned or the loan tile is
+    gone. More than one match is left untouched. With media_id only that
+    OverDrive edition's loan is returned (used when several editions are on loan).
+
+    LIVE TEST: Return link and the loan overflow menu. See LIBBY_RETURN_SELECTORS.
+    """
+    print(f"Returning audiobook loan '{title}'" + (f" by {author}" if author else "") + "...")
+    if not navigate_to_shelf(page):
+        return False
+    matches = _matching_shelf_rows(_loan_entries(page), title, author, media_id)
+    if not matches:
+        print(f"  No borrowed audiobook matching '{title}' to return.")
+        return False
+    if len(matches) > 1:
+        print(f"  {len(matches)} loans match '{title}'. Not returning one at random.")
+        for row in matches:
+            print(f"    - {row.get('title')} — {row.get('author')}")
+        return False
+
+    match = matches[0]
+    tile = audiobook_loan_tiles(page).nth(match['index'])
+    matched_title = match.get('title') or title
+    matched_author = match.get('author') or author
+
+    clicked = _click_first_visible_selector(tile, LIBBY_RETURN_SELECTORS)
+    if not clicked and _click_first_visible_selector(tile, LIBBY_LOAN_MENU_SELECTORS):
+        time.sleep(1)
+        clicked = _click_first_visible_selector(page, LIBBY_RETURN_SELECTORS)
+    if not clicked:
+        print(f"  Opening '{matched_title}' to find Return...")
+        try:
+            link = tile.locator('a.title-tile-action')
+            if link.count():
+                link.first.click(timeout=PLAYWRIGHT_TIMEOUT_MS)
+            else:
+                tile.click(timeout=PLAYWRIGHT_TIMEOUT_MS)
+        except Exception as e:
+            print(f"  Could not open the loan tile: {e}")
+            save_snapshot(page, "return_open_failed")
+            return False
+        try:
+            page.wait_for_load_state('networkidle', timeout=PLAYWRIGHT_TIMEOUT_MS)
+        except PlaywrightTimeoutError:
+            pass
+        time.sleep(2)
+        save_snapshot(page, "loan_title_for_return")
+        clicked = _click_first_visible_selector(page, LIBBY_RETURN_SELECTORS)
+    if not clicked:
+        print(f"  LIVE TEST: no Return control for '{matched_title}'.")
+        save_snapshot(page, "return_control_missing")
+        return False
+
+    try:
+        page.wait_for_load_state('networkidle', timeout=PLAYWRIGHT_TIMEOUT_MS)
+    except PlaywrightTimeoutError:
+        pass
+    time.sleep(2)
+    save_snapshot(page, "after_return_click")
+    _confirm_circ_action(page, 'return')
+    save_snapshot(page, "after_return_confirm")
+
+    wait_sec = min(30, PLAYWRIGHT_TIMEOUT_MS / 1000.0)
+    deadline = time.time() + wait_sec
+    while time.time() < deadline:
+        labels, body = collect_title_action_labels(page)
+        if return_success_text(labels, body):
+            print(f"Returned '{matched_title}'.")
+            return True
+        time.sleep(0.5)
+
+    if not navigate_to_shelf(page):
+        print(f"  Could not re-open the shelf to confirm '{matched_title}' was returned.")
+        return False
+    still = _matching_shelf_rows(_loan_entries(page), matched_title, matched_author, media_id)
+    if still:
+        print(f"  '{matched_title}' is still on the loans shelf.")
+        save_snapshot(page, "return_still_loaned")
+        return False
+    print(f"Returned '{matched_title}' (loan tile is gone).")
+    return True
+
+
+# LIVE TEST: cancelling a hold from its shelf tile. Libby's hold tile shows
+# "Manage Hold" or an overflow menu; the hold's title page shows "Cancel Hold".
+# These selectors mirror the Return flow and have not been run against a
+# signed-in session.
+LIBBY_CANCEL_HOLD_SELECTORS = (
+    'a[href*="/cancel-hold"]',  # LIVE TEST
+    'a[href*="cancelhold"]',  # LIVE TEST
+    'button:has-text("Cancel Hold")',  # LIVE TEST
+    'a:has-text("Cancel Hold")',  # LIVE TEST
+    'button:has-text("Cancel hold")',  # LIVE TEST
+    'button:has-text("Remove Hold")',  # LIVE TEST
+    'a:has-text("Remove Hold")',  # LIVE TEST
+)
+LIBBY_HOLD_MENU_SELECTORS = (
+    'button:has-text("Manage Hold")',  # LIVE TEST
+    'a:has-text("Manage Hold")',  # LIVE TEST
+) + LIBBY_LOAN_MENU_SELECTORS
+LIBBY_CANCEL_HOLD_CONFIRM_SELECTORS = (
+    'button.circ-confirm-button',  # LIVE TEST — same confirm button as borrow/return
+    'button:has-text("Cancel Hold")',  # LIVE TEST — dialog button repeats the action
+    'button:has-text("Yes")',  # LIVE TEST
+)
+
+
+def _hold_entries(page):
+    """Audiobook hold tiles on the shelf as {title, author, index, title_id}."""
+    titles, authors = collect_shelf_audiobook_holds(page)
+    tiles = audiobook_hold_tiles(page)
+    entries = []
+    for index, (title, author) in enumerate(zip(titles, authors)):
+        title_id = ''
+        try:
+            title_id = extract_title_id_from_tile(tiles.nth(index)) or ''
+        except Exception:
+            pass
+        entries.append({'title': title, 'author': author, 'index': index, 'title_id': title_id})
+    return entries
+
+
+def _matching_shelf_rows(rows, title, author='', media_id=None):
+    """Rows for one book; with media_id only that OverDrive edition."""
+    if media_id:
+        by_id = [row for row in rows if str(row.get('title_id') or '') == str(media_id)]
+        if by_id:
+            return by_id
+        if any(row.get('title_id') for row in rows):
+            return []  # ids are readable and none is this edition
+    return matching_entries(rows, title, author)
+
+
+def cancel_audiobook_hold(page, title, author='', media_id=None):
+    """Cancel one audiobook hold from the shelf.
+
+    Shelf, then the matching hold tile (by OverDrive id when given), then
+    Cancel Hold and its confirm button. Returns True when the hold is gone
+    afterwards (or was already gone), False when it is still there or the
+    control was not found. Without media_id, more than one matching hold
+    is left untouched.
+
+    LIVE TEST: see LIBBY_CANCEL_HOLD_SELECTORS / LIBBY_HOLD_MENU_SELECTORS.
+    """
+    label = f"'{title}'" + (f" (OverDrive {media_id})" if media_id else '')
+    print(f"Cancelling audiobook hold {label}...")
+    if not navigate_to_shelf(page):
+        return False
+    matches = _matching_shelf_rows(_hold_entries(page), title, author, media_id)
+    if not matches:
+        print(f"  No hold matching {label} on the shelf. Nothing to cancel.")
+        return True
+    if len(matches) > 1:
+        print(f"  {len(matches)} holds match {label}. Not cancelling one at random.")
+        return False
+
+    tile = audiobook_hold_tiles(page).nth(matches[0]['index'])
+    clicked = _click_first_visible_selector(tile, LIBBY_CANCEL_HOLD_SELECTORS)
+    if not clicked and _click_first_visible_selector(tile, LIBBY_HOLD_MENU_SELECTORS):
+        time.sleep(1)
+        clicked = _click_first_visible_selector(page, LIBBY_CANCEL_HOLD_SELECTORS)
+    if not clicked:
+        print(f"  Opening {label} to find Cancel Hold...")
+        try:
+            link = tile.locator('a.title-tile-action')
+            if link.count():
+                link.first.click(timeout=PLAYWRIGHT_TIMEOUT_MS)
+            else:
+                tile.click(timeout=PLAYWRIGHT_TIMEOUT_MS)
+        except Exception as e:
+            print(f"  Could not open the hold tile: {e}")
+            save_snapshot(page, "cancel_hold_open_failed")
+            return False
+        try:
+            page.wait_for_load_state('networkidle', timeout=PLAYWRIGHT_TIMEOUT_MS)
+        except PlaywrightTimeoutError:
+            pass
+        time.sleep(2)
+        clicked = _click_first_visible_selector(page, LIBBY_CANCEL_HOLD_SELECTORS)
+    if not clicked:
+        print(f"  LIVE TEST: no Cancel Hold control for {label}.")
+        save_snapshot(page, "cancel_hold_control_missing")
+        return False
+
+    time.sleep(1)
+    deadline = time.time() + min(10, PLAYWRIGHT_TIMEOUT_MS / 1000.0)
+    while time.time() < deadline:
+        if _click_first_visible_selector(page, LIBBY_CANCEL_HOLD_CONFIRM_SELECTORS):
+            break
+        time.sleep(0.5)
+    try:
+        page.wait_for_load_state('networkidle', timeout=PLAYWRIGHT_TIMEOUT_MS)
+    except PlaywrightTimeoutError:
+        pass
+    time.sleep(2)
+    save_snapshot(page, "after_cancel_hold")
+
+    if not navigate_to_shelf(page):
+        print(f"  Could not re-open the shelf to confirm {label} was cancelled.")
+        return False
+    if _matching_shelf_rows(_hold_entries(page), title, author, media_id):
+        print(f"  {label} is still on the holds shelf.")
+        save_snapshot(page, "cancel_hold_still_there")
+        return False
+    print(f"Cancelled hold {label}.")
+    return True
 
 
 def prompt_borrow_hold(page, preferred_title=''):
@@ -806,6 +3122,502 @@ def title_matches(requested, candidate):
     req = requested.lower()
     cand = candidate.lower()
     return req in cand or cand in req
+
+
+# Outcomes from place_audiobook_hold / classify_libby_title_actions.
+HOLD_PLACED = 'placed'
+HOLD_ALREADY_ON_HOLD = 'already_on_hold'
+HOLD_ALREADY_BORROWED = 'already_borrowed'
+HOLD_NOT_OWNED = 'not_owned'
+HOLD_AVAILABLE_NOW = 'available_now'
+HOLD_BORROWED = 'borrowed'
+HOLD_NOT_FOUND = 'not_found'
+HOLD_AMBIGUOUS = 'ambiguous'
+HOLD_FAILED = 'failed'
+HOLD_UNKNOWN = 'unknown'
+HOLD_CAN_PLACE = 'can_place'
+HOLD_DEFERRED = 'deferred_loan_cap'
+HOLD_DEFERRED_HOLDS = 'deferred_hold_reserved'
+HOLD_MULTIPLE = 'multiple_editions'  # several editions match; see _handle_multiple_editions
+
+
+def hold_result(status, title='', author='', detail=''):
+    """Structured result for place_audiobook_hold. No Playwright objects."""
+    return {
+        'status': status,
+        'title': title or '',
+        'author': author or '',
+        'detail': detail or '',
+    }
+
+
+def _author_tokens(name):
+    """Name tokens, lowercased, with a file-as comma flipped into the same set."""
+    name = normalize_text(name).lower()
+    if not name:
+        return []
+    if ',' in name:
+        last, _, rest = name.partition(',')
+        raw = rest.split() + last.split()
+    else:
+        raw = name.split()
+    return [part.strip('.') for part in raw if part.strip('.')]
+
+
+def author_last_name(name):
+    """Last token of a display name, or the surname before a comma in file-as form."""
+    name = normalize_text(name).lower()
+    if not name:
+        return ''
+    if ',' in name:
+        name = name.split(',', 1)[0].strip()
+    parts = name.split()
+    return parts[-1] if parts else ''
+
+
+def author_matches(requested, candidate):
+    """True when candidate is the requested author, or when no author was given.
+
+    'Le Guin, Ursula K.' matches 'Ursula K. Le Guin'. A shared surname is not
+    enough when the other name tokens differ ('Frank Herbert' vs 'Brian Herbert').
+    A surname alone ('Herbert') matches a full name with that surname.
+    An empty candidate does not satisfy a requested author.
+    """
+    if not requested:
+        return True
+    if not candidate:
+        return False
+    req = normalize_text(requested).lower()
+    cand = normalize_text(candidate).lower()
+    if req == cand or req in cand or cand in req:
+        return True
+    req_last = author_last_name(requested)
+    cand_last = author_last_name(candidate)
+    if not req_last or req_last != cand_last:
+        return False
+    req_tokens = set(_author_tokens(requested))
+    cand_tokens = set(_author_tokens(candidate))
+    if len(req_tokens) <= 1 or len(cand_tokens) <= 1:
+        return True
+    return bool((req_tokens & cand_tokens) - {req_last})
+
+
+def titles_equivalent(requested, candidate):
+    """True when two titles match after case and punctuation are stripped."""
+    def _norm(value):
+        return re.sub(r'[^a-z0-9]+', ' ', normalize_text(value).lower()).strip()
+    left, right = _norm(requested), _norm(candidate)
+    return bool(left) and left == right
+
+
+def matching_entries(entries, title, author=''):
+    """Shelf rows whose title matches. Prefer an author match when one was given.
+
+    A row with a blank author stays eligible only when no row has a matching
+    author. Shelf tiles sometimes omit the creator line.
+    """
+    title_hits = [entry for entry in entries if title_matches(title, entry.get('title', ''))]
+    if not author or not title_hits:
+        return title_hits
+    authored = [
+        entry for entry in title_hits
+        if entry.get('author') and author_matches(author, entry.get('author', ''))
+    ]
+    if authored:
+        return authored
+    return [entry for entry in title_hits if not entry.get('author')]
+
+
+# Per-book edition choices, shared with libby_sync's in-memory state["editions"]
+# (the same dict object, set at the start of a sync pass). Keys are
+# book_sync_key values such as "the unwanteds|mcmann"; values are
+# {"media_id": "534859", "chosen_at": ..., "note": ...}.
+BOOK_EDITIONS = {}
+
+
+def set_book_editions(editions):
+    """Point edition lookups at the sync state's editions dict (kept by reference)."""
+    global BOOK_EDITIONS
+    BOOK_EDITIONS = editions if isinstance(editions, dict) else {}
+
+
+def resolve_edition_override(title, author='', cfg=None, editions=None):
+    """OverDrive media id chosen for this Goodreads title, and where it came from.
+
+    Returns ('534859', 'book record') or ('534859', 'config') or ('', '').
+    Order: 1. the book's own record (the "editions" section of the sync state,
+    keyed like "the unwanteds|mcmann"), 2. the LIBBY_EDITION_OVERRIDES map in
+    the config file (a fallback for bulk or shared setups), 3. nothing, which
+    leaves normal matching.
+    """
+    title_key = re.sub(r'[^a-z0-9]+', ' ', normalize_text(title).lower()).strip()
+    last = author_last_name(author) if author else ''
+    book_key = f'{title_key}|{last}'
+    editions = BOOK_EDITIONS if editions is None else editions
+    record = editions.get(book_key) if isinstance(editions, dict) else None
+    if isinstance(record, dict):
+        media_id = str(record.get('media_id') or '').strip()
+    else:
+        media_id = str(record or '').strip() if record else ''
+    if media_id:
+        return media_id, 'book record'
+    cfg = config if cfg is None else cfg
+    overrides = (cfg or {}).get('LIBBY_EDITION_OVERRIDES') if isinstance(cfg, dict) else None
+    if not isinstance(overrides, dict):
+        return '', ''
+    wanted = {book_key, title_key, normalize_text(title).lower()}
+    for key, value in overrides.items():
+        k = normalize_text(str(key)).lower()
+        k_norm = re.sub(r'[^a-z0-9|]+', ' ', k).strip()
+        if k in wanted or k_norm in wanted or re.sub(r'\s*\|\s*', '|', k_norm) in wanted:
+            media_id = str(value).strip()
+            if media_id:
+                return media_id, 'config'
+    return '', ''
+
+
+def edition_override_for(title, author='', cfg=None):
+    """OverDrive media id chosen for this Goodreads title, or ''.
+
+    See resolve_edition_override for the precedence (book record, then config).
+    """
+    return resolve_edition_override(title, author, cfg)[0]
+
+
+EDITION_LOG_PREFIX = '[edition]'
+
+
+def edition_log(message):
+    """One auditable line about an edition choice, hold, grant, or cancellation."""
+    print(f"{EDITION_LOG_PREFIX} {message}")
+
+
+def matching_audiobook_editions(results, title, author=''):
+    """Every audiobook row that matches the title and author equally well.
+
+    Same rules as pick_audiobook_search_result (exact title first, then the
+    looser contains match), but returns all of them instead of refusing.
+    Rows with the same OverDrive id are listed once.
+    """
+    audiobooks = [row for row in results if (row.get('format') or '') == 'audiobook']
+
+    def _author_ok(row):
+        if not author:
+            return True
+        return author_matches(author, row.get('author', ''))
+
+    rows = [
+        row for row in audiobooks
+        if titles_equivalent(title, row.get('title', '')) and _author_ok(row)
+    ]
+    if not rows:
+        rows = [
+            row for row in audiobooks
+            if title_matches(title, row.get('title', '')) and _author_ok(row)
+        ]
+    seen = set()
+    unique = []
+    for row in rows:
+        media_id = str(row.get('title_id') or '')
+        if media_id and media_id in seen:
+            continue
+        if media_id:
+            seen.add(media_id)
+        unique.append(row)
+    return unique
+
+
+def _tile_action(page, tile):
+    if tile is not None:
+        labels, body = wait_for_tile_actions(tile)
+    else:
+        labels, body = collect_title_action_labels(page)
+    return classify_libby_title_actions(labels, body), labels, body
+
+
+def _fresh_edition_tile(page, query, media_id):
+    """Run the search again and return the result tile for one OverDrive id, or None.
+
+    Placing a hold can leave the results page, so later editions are found
+    again by id instead of reusing a stale tile.
+    """
+    if not query or not media_id:
+        return None
+    readiness, filtered = _run_one_search(page, query)
+    if readiness != 'results':
+        return None
+    scope = _search_result_scope(page)
+    if scope is None:
+        return None
+    for entry in collect_libby_search_entries(page, audiobook_filter_applied=filtered):
+        if str(entry.get('title_id') or '') == str(media_id):
+            return scope.locator('.title-tile').nth(entry['index'])
+    return None
+
+
+def _handle_multiple_editions(page, title, author, editions, allow_borrow=True, hold_guard=None):
+    """Automatic edition policy when several audiobook editions match.
+
+    1. If any edition is available now, borrow the first one (unless the loan
+       reserve or loan cap says no, which defers it as for a single edition).
+    2. Otherwise place a hold on every edition that accepts one, checking the
+       hold reserve (hold_guard) before each. Editions that do not fit are
+       reported as deferred so a later pass can place them.
+    An edition that is already borrowed is returned as already_borrowed.
+
+    The result is a hold_result plus media_ids (all / held / placed /
+    deferred / unholdable / failed) and, for a borrow, media_id.
+    """
+    ids = [str(e.get('title_id') or '') for e in editions]
+    classified = []
+    for entry in editions:
+        action, _labels, _body = _tile_action(page, entry.get('_tile'))
+        classified.append((entry, action))
+    edition_log(
+        f"'{title}': {len(editions)} matching audiobook editions: "
+        + ', '.join(f"OverDrive {str(e.get('title_id') or '?')} ({a})" for e, a in classified)
+    )
+    summary = {'all': ids, 'held': [], 'placed': [], 'deferred': [], 'unholdable': [], 'failed': []}
+
+    def _result(status, entry=None, detail=''):
+        result = hold_result(
+            status,
+            (entry or {}).get('title') or title,
+            (entry or {}).get('author') or author,
+            detail,
+        )
+        result['media_ids'] = summary
+        if entry is not None:
+            result['media_id'] = str(entry.get('title_id') or '')
+        return result
+
+    for entry, action in classified:
+        if action == HOLD_ALREADY_BORROWED:
+            edition_log(f"'{title}': OverDrive {entry.get('title_id')} is already borrowed; using it.")
+            return _result(HOLD_ALREADY_BORROWED, entry, 'An edition is already borrowed.')
+
+    available = [entry for entry, action in classified if action == HOLD_AVAILABLE_NOW]
+    if available:
+        entry = available[0]
+        media_id = str(entry.get('title_id') or '')
+        if not allow_borrow:
+            edition_log(
+                f"'{title}': OverDrive {media_id} is available now, but the loan slot is reserved; "
+                "deferring the borrow."
+            )
+            return _result(HOLD_DEFERRED, entry, 'Available now; loan limit reached, borrow deferred.')
+        edition_log(f"choice: '{title}' -> OverDrive {media_id}, the first edition available now. Borrowing.")
+        borrowed = borrow_audiobook_from_title_page(
+            page, entry.get('title') or title, scope=entry.get('_tile'),
+        )
+        if borrowed == CIRC_LOAN_CAP:
+            edition_log(f"'{title}': loan limit reached on the borrow sheet; OverDrive {media_id} deferred.")
+            return _result(HOLD_DEFERRED, entry, 'Available now; loan limit reached, borrow deferred.')
+        if borrowed:
+            return _result(HOLD_BORROWED, entry, 'Available now — borrowed the first available edition.')
+        return _result(HOLD_AVAILABLE_NOW, entry, 'Available now, but Borrow did not complete.')
+
+    first_action_done = False
+    query = (editions[0] if editions else {}).get('_query') or ''
+    for entry, action in classified:
+        media_id = str(entry.get('title_id') or '')
+        matched_title = entry.get('title') or title
+        matched_author = entry.get('author') or author
+        tile = entry.get('_tile')
+        if action == HOLD_ALREADY_ON_HOLD:
+            summary['held'].append(media_id)
+            continue
+        if action != HOLD_CAN_PLACE:
+            edition_log(f"'{title}': OverDrive {media_id} does not take a hold right now ({action}); skipping it.")
+            summary['unholdable'].append(media_id)
+            continue
+        if hold_guard is not None and not hold_guard():
+            edition_log(f"'{title}': hold on OverDrive {media_id} deferred; it would use the reserved hold slot.")
+            summary['deferred'].append(media_id)
+            continue
+        if first_action_done and media_id:
+            # The page may have moved on after the last hold; find this edition again.
+            fresh = _fresh_edition_tile(page, query, media_id)
+            if fresh is None:
+                edition_log(f"'{title}': OverDrive {media_id} was not found again in the results; retrying next pass.")
+                summary['failed'].append(media_id)
+                continue
+            tile = fresh
+            action, _labels, _body = _tile_action(page, tile)
+            if action == HOLD_ALREADY_ON_HOLD:
+                summary['held'].append(media_id)
+                continue
+            if action != HOLD_CAN_PLACE:
+                edition_log(f"'{title}': OverDrive {media_id} does not take a hold right now ({action}); skipping it.")
+                summary['unholdable'].append(media_id)
+                continue
+        first_action_done = True
+        result = _place_hold_on_tile(page, tile if tile is not None else page, tile,
+                                     matched_title, matched_author, hold_guard)
+        status = result.get('status')
+        if status == HOLD_PLACED:
+            edition_log(f"hold placed: '{title}' OverDrive {media_id}.")
+            summary['placed'].append(media_id)
+            summary['held'].append(media_id)
+        elif status == HOLD_DEFERRED_HOLDS:
+            edition_log(f"'{title}': hold on OverDrive {media_id} deferred; it would use the reserved hold slot.")
+            summary['deferred'].append(media_id)
+        else:
+            edition_log(f"'{title}': hold on OverDrive {media_id} did not complete ({status}); retrying next pass.")
+            summary['failed'].append(media_id)
+
+    if summary['held']:
+        detail = f"holds on {len(summary['held'])} of {len(ids)} editions"
+        status = HOLD_PLACED if summary['placed'] else HOLD_ALREADY_ON_HOLD
+        return _result(status, None, detail)
+    if summary['deferred']:
+        return _result(HOLD_DEFERRED_HOLDS, None, 'hold slot reserved')
+    if summary['failed']:
+        return _result(HOLD_FAILED, None, 'No edition hold could be placed.')
+    return _result(HOLD_UNKNOWN, None, 'No edition accepts a hold.')
+
+
+def pick_audiobook_search_result(results, title, author=''):
+    """Choose one audiobook search row.
+
+    ``results`` are dicts with title, author, format ('audiobook' or other),
+    and index. Ebook rows are ignored. Returns ``(row_or_None, status)``
+    where status is ``match``, ``not_found``, or ``ambiguous``.
+    """
+    audiobooks = [row for row in results if (row.get('format') or '') == 'audiobook']
+
+    def _author_ok(row):
+        if not author:
+            return True
+        return author_matches(author, row.get('author', ''))
+
+    exact = [
+        row for row in audiobooks
+        if titles_equivalent(title, row.get('title', '')) and _author_ok(row)
+    ]
+    if len(exact) == 1:
+        return exact[0], 'match'
+    if len(exact) > 1:
+        return None, HOLD_AMBIGUOUS
+    fuzzy = [
+        row for row in audiobooks
+        if title_matches(title, row.get('title', '')) and _author_ok(row)
+    ]
+    if len(fuzzy) == 1:
+        return fuzzy[0], 'match'
+    if len(fuzzy) > 1:
+        return None, HOLD_AMBIGUOUS
+    return None, HOLD_NOT_FOUND
+
+
+def _labels_have(labels, *needles):
+    for label in labels or []:
+        low = normalize_text(label).lower()
+        for needle in needles:
+            if needle.lower() in low:
+                return True
+    return False
+
+
+def _borrow_action_labels(labels):
+    """Visible labels that are a Borrow button, not a 'Ready to borrow!' status."""
+    hits = []
+    for label in labels or []:
+        low = normalize_text(label).lower()
+        if not low or 'place hold' in low or 'ready to borrow' in low:
+            continue
+        if low == 'borrow' or low.startswith('borrow '):
+            hits.append(label)
+    return hits
+
+
+def classify_libby_title_actions(labels, body_text=''):
+    """Classify the open Libby title page from visible button text.
+
+    ``labels`` are visible button and link strings. ``body_text`` is the
+    action region's visible text. Does not decide not_found (that is a
+    search miss). Returns a HOLD_* status, or HOLD_CAN_PLACE when Place Hold
+    is the control to click.
+
+    'ready to borrow' alone is a hold-status whisper, not an available copy.
+    A label whose text is 'Borrow' (or starts with 'Borrow ') is available now.
+    """
+    labels = list(labels or [])
+    text = normalize_text(body_text).lower()
+    combined = ' '.join([text] + [normalize_text(label).lower() for label in labels])
+    has_place = _labels_have(labels, 'place hold')
+    borrow_actions = _borrow_action_labels(labels)
+
+    if borrow_actions:
+        return HOLD_AVAILABLE_NOW
+    if has_place:
+        return HOLD_CAN_PLACE
+
+    on_hold_phrases = (
+        'on hold',
+        'wait list',
+        'waiting list',
+        'cancel hold',
+        'suspend hold',
+        'manage hold',
+        "you're number",
+        'you are number',
+    )
+    if any(phrase in combined for phrase in on_hold_phrases):
+        return HOLD_ALREADY_ON_HOLD
+    if (
+        _labels_have(labels, 'open audiobook', 'return title', 'return to library')
+        or 'borrowed until' in combined
+    ):
+        return HOLD_ALREADY_BORROWED
+
+    not_owned_phrases = (
+        'not available from your library',
+        "isn't available from your library",
+        'is not available from your library',
+        'not owned by your library',
+        'unavailable at your library',
+        'recommend to library',
+        'recommend this title',
+        'notify me',
+        'request this title',
+        'deep search',
+    )
+    if any(phrase in combined for phrase in not_owned_phrases) or _labels_have(
+        labels, 'notify me', 'deep search'
+    ):
+        return HOLD_NOT_OWNED
+    return HOLD_UNKNOWN
+
+
+def hold_is_ready(status_text):
+    """True when a shelf hold status means the copy can be borrowed now."""
+    text = normalize_text(status_text).lower()
+    if not text:
+        return False
+    if 'ready' in text and 'borrow' in text:
+        return True
+    if 'available now' in text:
+        return True
+    return False
+
+
+def return_success_text(labels, body_text=''):
+    """True when visible copy says the loan was returned.
+
+    The word "Return" on the button itself does not count. "Returned" does.
+    """
+    combined = ' '.join(
+        [normalize_text(body_text).lower()]
+        + [normalize_text(label).lower() for label in (labels or [])]
+    )
+    if re.search(r'\breturned\b', combined):
+        return True
+    phrases = (
+        'return complete',
+        'thanks for returning',
+    )
+    return any(phrase in combined for phrase in phrases)
 
 
 def explain_missing_audiobook(page, requested_title):
@@ -1086,7 +3898,7 @@ def download_cover_image(cover_url, dest_dir):
     if not cover_url:
         return None
     try:
-        response = requests.get(cover_url, timeout=30)
+        response = http_get(cover_url, deadline_s=120, retries=1)
         response.raise_for_status()
         content_type = (response.headers.get('content-type') or '').lower()
         if 'png' in content_type:
@@ -1263,7 +4075,8 @@ def fetch_title_metadata(page, tile, fallback_title, fallback_author='', title_i
             except PlaywrightTimeoutError:
                 pass
             time.sleep(2)
-            page.wait_for_selector('.title-list-tiles .title-tile', timeout=PLAYWRIGHT_TIMEOUT_MS)
+            if not wait_for_shelf_ready(page):
+                raise PlaywrightTimeoutError('shelf was not ready after leaving title details')
         except Exception as e:
             print(f"  [metadata] warning: could not return to shelf cleanly: {e}")
 
@@ -1282,6 +4095,14 @@ def handle_request(request):
     # match the audio it actually streams, which would mis-pair a CDN download onto the
     # wrong part (e.g. saving Part 5's audio as Part_01.mp3).
     if not downloads_enabled:
+        # Still remember the signed URL of any part the player loads early
+        # (often Part 1, buffered before the rewind). Nothing is downloaded or
+        # accepted here; Step 4 can fetch that part by its own URL later.
+        if "listen.libbyapp.com" in request.url:
+            early = re.search(r"Part(\d+).mp3\?cmpt=", request.url, re.IGNORECASE)
+            if early:
+                with active_downloads_lock:
+                    _signed_spine_urls.setdefault(int(early.group(1)), request.url)
         return
 
     # Case 1: Intercept initial Libby part request (contains PartXX.mp3)
@@ -1363,7 +4184,7 @@ def handle_request(request):
             try:
                 probe_headers = {k: v for k, v in request.headers.items() if k.lower() != "range"}
                 probe_headers["Range"] = "bytes=0-0"
-                probe = requests.get(cdn_audio_url, headers=probe_headers, timeout=30)
+                probe = http_get(cdn_audio_url, headers=probe_headers, deadline_s=60, retries=1)
                 content_range = probe.headers.get("content-range", "")
                 if "/" in content_range:
                     remote_size = int(content_range.rsplit("/", 1)[-1])
@@ -1393,7 +4214,7 @@ def handle_request(request):
             download_headers = {k: v for k, v in request.headers.items() if k.lower() != "range"}
             download_headers["Range"] = "bytes=0-"
             # Set a timeout for the requests call to prevent indefinite hangs
-            download_response = requests.get(cdn_audio_url, headers=download_headers, timeout=60) # 60 seconds timeout
+            download_response = http_get(cdn_audio_url, headers=download_headers, deadline_s=300, retries=2)
 
             content_length = len(download_response.content)
             print(f"  Requests.get() Response Body Size: {content_length} bytes for Part {part_number}")
@@ -1423,8 +4244,8 @@ def handle_request(request):
                     print("  (403 Forbidden: Access denied. This might indicate an issue with session or token.)")
                 elif content_length == 0:
                     print("  (Empty response body received. This is unexpected for an actual audio part.)")
-        except requests.exceptions.Timeout:
-            print(f"  TimeoutError: requests.get() for Part {part_number} did not finish within 60 seconds.")
+        except requests.exceptions.Timeout as e_timeout:
+            print(f"  TimeoutError: requests.get() for Part {part_number} timed out: {e_timeout}")
         except requests.exceptions.RequestException as e:
             print(f"  Requests Error: An error occurred during requests.get() for Part {part_number}: {e}")
         except Exception as e:
@@ -1441,327 +4262,951 @@ def handle_request(request):
 # Global variable for configuration (will be loaded in run())
 config = {}
 
-def run():
-    """Main function to execute the automation script."""
+# How the last download_playing_audiobook call ended. A book only counts as
+# complete when the player loaded and the forward pass reached the last chapter.
+last_download_status = {'player_ready': False, 'reached_end': False}
+
+PLAYER_READY_TIMEOUT_MS = 30000
+PLAYER_RELOADS = 2
+
+
+def wait_for_player_ready(page, reloads=PLAYER_RELOADS, timeout_ms=PLAYER_READY_TIMEOUT_MS):
+    """Wait for the player's Next Chapter control. Reload the page when it never shows."""
+    for attempt in range(reloads + 1):
+        try:
+            frame = page.frame_locator('iframe[src*="listen.libbyapp.com"]')
+            frame.locator('button[aria-label*="Next Chapter"]').first.wait_for(state='visible', timeout=timeout_ms)
+            if attempt:
+                print(f"  Player controls appeared after {attempt} reload(s).")
+            return True
+        except PlaywrightTimeoutError:
+            if attempt >= reloads:
+                break
+            print(f"Player controls did not appear within {timeout_ms // 1000}s; reloading the player ({attempt + 1}/{reloads})...")
+            try:
+                page.reload(wait_until='domcontentloaded', timeout=PLAYWRIGHT_TIMEOUT_MS * 2)
+            except Exception as e:
+                if is_closed_target_error(e):
+                    raise
+                print(f"  Player reload failed: {e}")
+            time.sleep(5)
+    return False
+
+
+def seek_search_for_part(page, player_frame, target, lo_px, hi_px, max_probes=20, trigger_timeout_s=12):
+    """Binary-search the seekometer tape for ``target``. True when it was accepted.
+
+    Uses the same order gate as the forward pass: only the expected part is
+    accepted, so a probe inside ``target`` captures it.
+    """
+    if lo_px is None or hi_px is None or hi_px <= lo_px:
+        return False
+    s_lo, s_hi = float(lo_px), float(hi_px)
+    probes = 0
+    while probes < max_probes and next_expected_part() == target:
+        if s_hi - s_lo < 30:
+            break
+        mid = (s_lo + s_hi) / 2.0
+        seq_before = _trigger_seq
+        landed_px = seek_tape_to_px(page, player_frame, mid)
+        if landed_px is None:
+            return False
+        probes += 1
+        deadline = time.time() + trigger_timeout_s
+        while time.time() < deadline and _trigger_seq == seq_before:
+            time.sleep(0.25)
+        if _trigger_seq != seq_before:
+            last_seq = _trigger_seq
+            quiet_since = time.time()
+            settle_deadline = time.time() + 8
+            while time.time() < settle_deadline and (time.time() - quiet_since) < 2.0:
+                time.sleep(0.25)
+                if _trigger_seq != last_seq:
+                    last_seq = _trigger_seq
+                    quiet_since = time.time()
+        cur = _last_seen_part
+        settled = tape_position_px(player_frame)
+        if settled is None:
+            settled = landed_px
+        print(f"  [seek-search] probe {probes}/{max_probes}: tape_px={settled:.0f} -> part {cur} (target {target})")
+        if cur < target:
+            s_lo = max(s_lo, settled)
+        elif cur > target:
+            s_hi = min(s_hi, settled)
+    return next_expected_part() != target
+
+def download_playing_audiobook(page, book_download_dir, title_metadata, selected_title, selected_author=''):
+    """Rewind and download parts for an audiobook whose Libby player is already open.
+
+    config['DOWNLOAD_DIRECTORY'] must already be the book folder. Returns how
+    many mp3 files are in that folder. This is the same forward pass the
+    interactive shelf flow uses.
+    """
+    print("Audiobook player opened. Rewinding to beginning...")
+    time.sleep(5)
+    save_snapshot(page, "player_opened")
+    save_debug_screenshot(page, "16_after_audiobook_detail_load.png")
+
+    # Navigate to the beginning of the book so the forward pass starts from Part 1.
+    # Recording is gated to strict ascending order (see handle_request), so the
+    # resume position that loaded above was ignored; Part 1 will be the first part
+    # accepted once the rewind navigation triggers it.
+    global downloads_enabled, _latest_libby_part_number_trigger
+    last_download_status['player_ready'] = False
+    last_download_status['reached_end'] = False
+    # Wait for the player to be ready before rewinding, keyed on the Next Chapter
+    # button. That button is present throughout the book, whereas Previous Chapter
+    # is hidden at the very start. A player that never shows it is reloaded; if it
+    # still never loads, stop here instead of mistaking it for the end of the book.
+    if not wait_for_player_ready(page):
+        print("Player controls never appeared, even after reloading. Not downloading this time.")
+        save_snapshot(page, "player_not_ready")
+        reset_download_state()
+        return 0
+    last_download_status['player_ready'] = True
+    try:
+        player_frame_init = page.frame_locator('iframe[src*="listen.libbyapp.com"]')
+
+        # The initial auto-load (resume position + manifest traffic) is done. Enable
+        # the handler now so the rewind navigation's Part 1 trigger is the first
+        # thing captured - not the mid-book resume position that loaded above.
+        downloads_enabled = True
+        print("Rewind step reached: request handler enabled, capturing from Part 1 onward.")
+
+        # If Libby shows a "Recent place" history-back button pointing near the
+        # start of the book, click it to jump straight there instead of stepping
+        # back one chapter at a time.
+        try:
+            back_btn = player_frame_init.locator('button.history-bar-back-button')
+            if back_btn.count() > 0 and back_btn.first.is_visible():
+                place_text = back_btn.first.locator('.place-phrase-visual').first.text_content().strip()
+                total_sec = 0
+                for segment in place_text.split(':'):
+                    total_sec = total_sec * 60 + int(segment)
+                if total_sec == 0:
+                    print(f"History-back button offers recent place {place_text}; jumping straight to it.")
+                    back_btn.first.click(timeout=3000)
+                    time.sleep(3)
+                else:
+                    print(f"History-back button present but points to {place_text}; ignoring it.")
+        except Exception as e:
+            print(f"History-back shortcut not used: {e}")
+
+        for rewind_i in range(300):
+            try:
+                click_prev_chapter(player_frame_init, timeout=2000)
+                time.sleep(0.5)
+            except (PlaywrightTimeoutError, Exception):
+                print(f"Reached beginning of book after {rewind_i} Previous Chapter clicks.")
+                break
+        time.sleep(3)
+    except Exception as e:
+        print(f"Error rewinding to beginning: {e}")
+
+    # --- Step 3: Player Control and Forward Part Discovery ---
+    initial_parts_count = len(downloaded_parts)
+    no_new_parts_count = 0
+    # Parts are often longer than several chapters (Shades of Grey's Part 1 spans
+    # 10+ chapters), so 10 clicks without a new part stopped books at 0 parts.
+    MAX_NO_NEW_PARTS_ITERATIONS = 40 # Stop if no new parts found for this many clicks
+    MAX_FORWARD_CLICKS = 500 # Safety limit for forward clicks
+
+    MAX_SEEK_PROBES = 20          # Binary-search probes per missing part (resolution ~1/2^20 of the slider)
+    SEEK_TRIGGER_TIMEOUT_SEC = 12  # Max wait for a fresh part trigger after a seek probe (the player defers loading after rapid scrubs)
+    MAX_GAP_SKIP_CLICKS = 200     # Fallback 15s-skip budget floor when no seek slider is found
+    GAP_SKIP_WAIT_SEC = 2         # Wait after each seek/skip for the part trigger to fire
+
+    for i in range(MAX_FORWARD_CLICKS):
+        current_parts_count = len(downloaded_parts)
+        expected_next_part = next_expected_part()  # Next part we still need, in order
+        print(f"Forward pass iteration {i+1}. Current parts downloaded: {current_parts_count} (expect next part {expected_next_part})")
+
+        # Advance with the "Next Chapter" button only (aria-label match). This has
+        # proven reliable; the old fallback selectors (chapter-bar-next-button,
+        # 15s-skip, JS clicks) were removed because they stay present-but-hidden at
+        # the end of the book and kept the loop "advancing" forever.
+        player_frame = page.frame_locator('iframe[src*="listen.libbyapp.com"]')
+        next_chapter_btn = player_frame.locator('button[aria-label*="Next Chapter"]')
+
+        # Log the button's state every iteration so its behaviour (especially at the
+        # end of the book, where it becomes present-but-hidden) is always visible.
+        nc_count = -1
+        nc_visible = False
+        nc_aria = None
+        nc_bbox = None
+        try:
+            nc_count = next_chapter_btn.count()
+            if nc_count > 0:
+                first_btn = next_chapter_btn.first
+                nc_visible = first_btn.is_visible()
+                nc_aria = first_btn.get_attribute('aria-label')
+                nc_bbox = first_btn.bounding_box()
+        except Exception as e:
+            print(f"  [next-chapter] error reading button metadata: {e}")
+        print(f"  [next-chapter] count={nc_count} visible={nc_visible} aria-label={nc_aria!r} bbox={nc_bbox}")
+
+        # End of book: the Next Chapter button is gone or no longer visible (it stays
+        # in the DOM but hidden on the last chapter). Playback never reaches the true
+        # audio end via chapter skips, so this - not the play button's "The End"
+        # text - is our stop signal.
+        if nc_count == 0 or not nc_visible:
+            if nc_count < 0:
+                print("Player is unreachable (browser or page closed). Stopping forward pass.")
+                break
+            print("End of book detected: 'Next Chapter' button is not present/visible. Stopping forward pass.")
+            last_download_status['reached_end'] = True
+            save_snapshot(page, "end_of_book")
+            break
+
+        button_found = False
+        try:
+            next_chapter_btn.first.click(timeout=2000)
+            print("  Clicked Next Chapter.")
+            button_found = True
+            time.sleep(5)
+        except (PlaywrightTimeoutError, Exception) as e:
+            print(f"  Next Chapter click failed despite being visible: {e}")
+            break # Treat an unclickable button as end of book
+
+        # Gap recovery: chapters can span multiple audio parts, so a Next
+        # Chapter jump can skip over the start of a part entirely (e.g. it lands
+        # on Part 6 while Part 5 was never played). Because recording is gated to
+        # ascending order, the skipped part simply never got accepted: the next
+        # expected part is still missing even though we've now seen a higher part.
+        # When that happens, step back chapter-by-chapter until the player is
+        # positioned BEFORE the missing part, then advance in 15s steps; each
+        # skipped part triggers in order and is accepted as we pass through it.
+        if button_found:
+            time.sleep(2)  # let the part trigger from the chapter jump arrive
+            landed = _last_seen_part  # highest part the player has reached so far
+            missing_part = expected_next_part
+            if landed > missing_part:
+                print(f"Gap detected: player reached Part {landed} but Part {missing_part} was skipped. Stepping back to before Part {missing_part}...")
+                save_snapshot(page, f"gap_recovery_part{missing_part}")
+                player_frame = page.frame_locator('iframe[src*="listen.libbyapp.com"]')
+                # We're sitting at the overshoot chapter's start right now: the
+                # missing part's boundary lies BEFORE this tape position. Record it
+                # as the upper bound for the seek search below.
+                gap_hi_px = tape_position_px(player_frame)
+
+                # Step back one chapter at a time until the player lands on a part
+                # earlier than the one we're missing (a single chapter back is often
+                # not enough - the skipped part can start several chapters earlier).
+                MAX_BACK_CHAPTERS = 15
+                back_clicks = 0
+                while back_clicks < MAX_BACK_CHAPTERS:
+                    try:
+                        click_prev_chapter(player_frame, timeout=3000)
+                    except (PlaywrightTimeoutError, Exception) as e:
+                        print(f"  Reached start of book while stepping back ({e}).")
+                        break
+                    back_clicks += 1
+                    time.sleep(2)
+                    if _last_seen_part and _last_seen_part < missing_part:
+                        print(f"  Stepped back {back_clicks} chapter(s) to Part {_last_seen_part}; now scanning forward for Part {missing_part}.")
+                        break
+                else:
+                    print(f"  Stepped back {back_clicks} chapters (cap reached); scanning forward from here.")
+
+                # Binary-search the seekometer tape for the missing part(s).
+                # The tape is time-linear over the whole book (2px/sec), so seeking
+                # to a tape position triggers that position's part request, and
+                # position -> part number is monotonic: each probe halves the
+                # interval. The order gate reads out the result: overshoot probes
+                # are ignored, and the probe that lands inside the target part is
+                # the expected one, so it's accepted and downloads.
+                # Search between here (known to be in a part < target after the
+                # step-back) and the overshoot chapter's start captured above.
+                lo = tape_position_px(player_frame)
+                hi = gap_hi_px
+                if hi is None:
+                    try:
+                        tape_w = player_frame.locator('.seekometer-tape').first.evaluate("el => el.getBoundingClientRect().width")
+                        hi = float(tape_w)
+                    except Exception as e:
+                        print(f"  [tape-seek] could not read tape width ({e})")
+                gap_px = (hi - lo) if (lo is not None and hi is not None and hi > lo) else None
+                seek_ok = gap_px is not None
+                if not seek_ok:
+                    print(f"  [seek-search] no usable tape bounds (lo={lo}, hi={hi}); falling back to 15s skips.")
+                elif gap_px < SMALL_GAP_PX:
+                    # Tape-search snaps ~30s and will skip a part shorter than that
+                    # (end-matter like Author/Notes/Closing is often only 1-2 min total).
+                    print(f"  Gap is only {gap_px / TAPE_PX_PER_SEC:.0f}s of audio; walking 15s instead of tape-searching.")
+                    seek_ok = False
+                if seek_ok:
+                    while next_expected_part() < landed and seek_ok:
+                        target = next_expected_part()
+                        s_lo, s_hi = lo, hi
+                        probes = 0
+                        while probes < MAX_SEEK_PROBES and next_expected_part() == target:
+                            if s_hi - s_lo < 30:  # interval down to ~15s of audio; boundary pinned
+                                print(f"  [seek-search] interval collapsed to {s_hi - s_lo:.0f}px without capturing Part {target}.")
+                                break
+                            mid = (s_lo + s_hi) / 2.0
+                            seq_before = _trigger_seq
+                            landed_px = seek_tape_to_px(page, player_frame, mid)
+                            if landed_px is None:
+                                print("  [seek-search] tape drag failed; falling back to 15s skips.")
+                                seek_ok = False
+                                break
+                            probes += 1
+                            # Wait for a FRESH trigger from this seek before classifying
+                            # the probe - a fixed short sleep can read a stale part number
+                            # and misclassify. Seeks within the already-loaded part fire
+                            # no new trigger, so on timeout the stale value IS correct.
+                            probe_deadline = time.time() + SEEK_TRIGGER_TIMEOUT_SEC
+                            while time.time() < probe_deadline and _trigger_seq == seq_before:
+                                time.sleep(0.25)
+                            fresh = _trigger_seq != seq_before
+                            if fresh:
+                                # Scrubbing fires triggers for parts merely passed over.
+                                # Wait for the stream to go quiet (2s) so we read the
+                                # trigger belonging to the tape's resting position.
+                                last_seq = _trigger_seq
+                                quiet_since = time.time()
+                                settle_deadline = time.time() + 8
+                                while time.time() < settle_deadline and (time.time() - quiet_since) < 2.0:
+                                    time.sleep(0.25)
+                                    if _trigger_seq != last_seq:
+                                        last_seq = _trigger_seq
+                                        quiet_since = time.time()
+                            cur = _last_seen_part
+                            # Classify against where the tape actually SETTLED, not the
+                            # requested midpoint - drags aren't pixel-accurate and the
+                            # tape can drift after release; narrowing by the wrong
+                            # coordinate corrupts the interval.
+                            settled_px = tape_position_px(player_frame)
+                            if settled_px is None:
+                                settled_px = landed_px
+                            print(f"  [seek-search] probe {probes}/{MAX_SEEK_PROBES}: tape_px={settled_px:.0f} (~{settled_px / TAPE_PX_PER_SEC / 60:.1f} min) -> part {cur} ({'fresh trigger' if fresh else 'no new trigger'}, target {target})")
+                            if cur < target:
+                                s_lo = max(s_lo, settled_px)
+                            elif cur > target:
+                                s_hi = min(s_hi, settled_px)
+                        if not seek_ok:
+                            break
+                        if next_expected_part() == target:
+                            print(f"  Seek search could not trigger Part {target} in {probes} probes; falling back to 15s skips.")
+                            break
+                        print(f"  Seek search captured Part {target} in {probes} probes.")
+                        lo = tape_position_px(player_frame) or lo  # continue from here for the next missing part
+
+                # Fallback when no slider was found, the gap is tiny, or the search
+                # stalled: walk 15s through the gap. Rewind first if the playhead
+                # is already past the missing part (advancing from 100% is a no-op).
+                if next_expected_part() < landed:
+                    skip_budget = MAX_GAP_SKIP_CLICKS
+                    try:
+                        nc = player_frame.locator('button[aria-label*="Next Chapter"]').first
+                        label = ""
+                        if nc.count() > 0 and nc.is_visible():
+                            label = nc.get_attribute('aria-label') or ""
+                        hours_m = re.search(r'(\d+)\s*hour', label)
+                        minutes_m = re.search(r'(\d+)\s*minute', label)
+                        total_min = (int(hours_m.group(1)) * 60 if hours_m else 0) + (int(minutes_m.group(1)) if minutes_m else 0)
+                        if total_min:
+                            skip_budget = max(skip_budget, (total_min * 60) // 15 + 20)
+                            print(f"  Chapter ahead is ~{total_min} min of audio; skip budget set to {skip_budget}.")
+                    except Exception:
+                        pass
+                    if gap_px:
+                        skip_budget = max(skip_budget, int(gap_px / TAPE_PX_PER_SEC / 15) + 40)
+                    fill_gap_with_15s_skips(
+                        page, player_frame, landed,
+                        lo_px=lo, skip_budget=skip_budget, wait_sec=GAP_SKIP_WAIT_SEC,
+                    )
+
+                if next_expected_part() < landed:
+                    print(f"  Gap recovery gave up; Part {next_expected_part()} still missing (Step 4 will retry).")
+                else:
+                    print(f"  Gap recovery done; parts up to {landed - 1} captured. Resuming chapter skips to reach Part {landed}.")
+
+                # An accepted trigger only marks the part; the browser's CDN audio
+                # fetch is still in flight. Clicking Next Chapter now can abort that
+                # fetch ("No Playwright response object"), losing the part until the
+                # Step 4 retry. Let pending downloads settle before navigating away.
+                pending = []
+                wait_deadline = time.time() + 20
+                while time.time() < wait_deadline:
+                    with active_downloads_lock:
+                        pending = sorted(p for p in found_parts if p not in downloaded_parts)
+                    if not pending:
+                        break
+                    time.sleep(1)
+                if pending:
+                    print(f"  Warning: recovered part(s) {pending} still not downloaded after 20s; Step 4 will retry them.")
+
+        if len(downloaded_parts) == current_parts_count:
+            no_new_parts_count += 1
+            print(f"No new parts detected in this iteration ({no_new_parts_count}/{MAX_NO_NEW_PARTS_ITERATIONS}).")
+            if no_new_parts_count >= MAX_NO_NEW_PARTS_ITERATIONS:
+                print("Stopping forward pass: No new parts found for several iterations.")
+                break
+        else:
+            no_new_parts_count = 0 # Reset counter if new parts were found
+
+    print(f"Forward pass complete. Total unique parts found: {len(downloaded_parts)}")
+    print(f"Highest part number downloaded: {max_part_number_found}; highest part number seen in any trigger: {max_part_number_seen}")
+
+    # --- Wait for all active downloads to complete before proceeding ---
+    print("Waiting for all active downloads to complete...")
+    while True:
+        with active_downloads_lock:
+            current_active = active_downloads_count
+        if current_active == 0:
+            print("All downloads appear to be complete.")
+            break
+        print(f"Still {current_active} downloads active. Waiting...")
+        time.sleep(5) # Wait a bit before checking again
+
+    # --- Step 4: Retrieve Missing Parts via Signed URL Extraction ---
+    print("Checking for any missing parts and attempting to retrieve them...")
+    # Range over the highest part SEEN, not just downloaded: parts skipped by
+    # chapter jumps were never accepted, so max_part_number_found alone would
+    # undercount and silently declare success with parts missing (e.g. a run
+    # that downloaded 1-8 but saw triggers for 11 is missing 9-11, not "done").
+    highest_known_part = max(max_part_number_found, max_part_number_seen)
+    with active_downloads_lock:
+        sniffed = dict(_sniffed_spine_urls)
+    if sniffed:
+        manifest_max = max(sniffed)
+        print(f"  Player manifest lists signed URLs for {len(sniffed)} part(s), up to Part {manifest_max}.")
+        highest_known_part = max(highest_known_part, manifest_max)
+        for part_num, signed in sniffed.items():
+            _signed_spine_urls.setdefault(part_num, signed)
+    missing_parts = []
+    for i in range(1, highest_known_part + 1):
+        if i not in downloaded_parts:
+            missing_parts.append(i)
+
+    if not missing_parts:
+        print("No missing parts detected. All parts downloaded successfully!")
+    else:
+        print(f"Missing parts identified: {sorted(missing_parts)}")
+
+        # These parts' triggers were accepted during the forward pass, but the
+        # audio download never completed. The order gate in handle_request keys
+        # on found_parts, so unless we evict them it would reject every re-trigger
+        # as out-of-order (expecting a part past the end of the book) and the
+        # retries below could never succeed.
+        with active_downloads_lock:
+            for p in missing_parts:
+                found_parts.discard(p)
+            _latest_libby_part_number_trigger = None
+
+        player_frame_obj = None
+        for frame in page.frames:
+            if 'listen.libbyapp.com' in frame.url:
+                player_frame_obj = frame
+                break
+
+        # Try to extract all signed spine URLs from the player's JavaScript
+        if player_frame_obj and len(_signed_spine_urls) < highest_known_part:
+            print("Extracting signed spine URLs from player...")
+            try:
+                spine_data = player_frame_obj.evaluate(r"""
+                    () => {
+                        try {
+                            var results = {};
+                            var scripts = document.querySelectorAll('script');
+                            for (var s of scripts) {
+                                var text = s.textContent || '';
+                                var matches = text.matchAll(/Part(\d+)\.mp3\?cmpt=([A-Za-z0-9+\/=%]+--[a-f0-9]+)/g);
+                                for (var m of matches) {
+                                    results[parseInt(m[1])] = m[2];
+                                }
+                            }
+                            function searchObj(obj, depth) {
+                                if (depth > 3 || !obj) return;
+                                try {
+                                    if (typeof obj === 'string' && obj.includes('cmpt=') && obj.includes('Part')) {
+                                        var m = obj.match(/Part(\d+)\.mp3\?cmpt=([A-Za-z0-9+\/=%]+--[a-f0-9]+)/);
+                                        if (m) results[parseInt(m[1])] = m[2];
+                                    }
+                                    if (typeof obj === 'object') {
+                                        for (var k in obj) {
+                                            try { searchObj(obj[k], depth + 1); } catch(e) {}
+                                        }
+                                    }
+                                } catch(e) {}
+                            }
+                            try { searchObj(window.__NEXT_DATA__, 0); } catch(e) {}
+                            try { searchObj(window.__STATE__, 0); } catch(e) {}
+                            try { searchObj(window.roster, 0); } catch(e) {}
+                            return {found: Object.keys(results).length, urls: results};
+                        } catch(e) {
+                            return {error: e.message, found: 0, urls: {}};
+                        }
+                    }
+                """)
+                print(f"  Spine URL extraction: found {spine_data.get('found', 0)} signed URLs")
+                if spine_data.get('urls'):
+                    for part_str, cmpt in spine_data['urls'].items():
+                        part_num = int(part_str)
+                        if part_num not in _signed_spine_urls and _libby_url_template:
+                            full_url = f"{_libby_url_template}Part{part_num:02d}.mp3?cmpt={cmpt}"
+                            _signed_spine_urls[part_num] = full_url
+            except Exception as e:
+                print(f"  Spine URL extraction failed: {e}")
+
+        for missing_part in sorted(missing_parts):
+            if missing_part in downloaded_parts:
+                continue
+            print(f"Attempting to retrieve missing Part {missing_part} (spine {missing_part - 1})...")
+
+            # Method 1: Fetch the signed URL directly. Audio().load() is a no-op
+            # when the player already buffered this part (typical at The End),
+            # and the order gate would reject an out-of-order re-trigger.
+            if missing_part in _signed_spine_urls and missing_part not in downloaded_parts:
+                signed_url = _signed_spine_urls[missing_part]
+                print(f"  Using signed URL for Part {missing_part}...")
+                download_part_from_signed_url(page, missing_part, signed_url)
+
+            if missing_part in downloaded_parts:
+                print(f"  Successfully retrieved Part {missing_part}!")
+            else:
+                print(f"  Failed to retrieve Part {missing_part}.")
+
+        # Method 2: 15s rewind/advance from the current playhead. Missing parts
+        # at the end of the book sit just behind The End; chapter-scanning from
+        # the start fails because Previous/Next Chapter are relabelled there.
+        still_missing = [p for p in missing_parts if p not in downloaded_parts]
+        if still_missing and page_is_alive(page):
+            # Method 1b: binary-search the whole tape for each missing part. A
+            # chapter that spans several parts (Protector's 205-minute chapter
+            # over Parts 5-7) is too long for the 15s walk below.
+            player_fl = page.frame_locator('iframe[src*="listen.libbyapp.com"]')
+            tape_w = None
+            try:
+                tape_w = float(player_fl.locator('.seekometer-tape').first.evaluate("el => el.getBoundingClientRect().width"))
+            except Exception as e:
+                print(f"  [seek-search] could not read tape width ({e})")
+            if tape_w:
+                for target in list(still_missing):
+                    if target in downloaded_parts or next_expected_part() != target:
+                        continue
+                    print(f"  Tape search for missing Part {target}...")
+                    if seek_search_for_part(page, player_fl, target, 0, tape_w):
+                        wait_deadline = time.time() + 30
+                        while time.time() < wait_deadline and target not in downloaded_parts:
+                            time.sleep(1)
+                        if target in downloaded_parts:
+                            print(f"  Successfully retrieved Part {target} by tape search.")
+                        else:
+                            # Accepted but the audio fetch did not land; try its signed URL.
+                            if target in _signed_spine_urls:
+                                download_part_from_signed_url(page, target, _signed_spine_urls[target])
+                    with active_downloads_lock:
+                        # Do not let a captured-but-undownloaded part block the next target.
+                        if target not in downloaded_parts:
+                            found_parts.discard(target)
+                            break
+            still_missing = [p for p in missing_parts if p not in downloaded_parts]
+        if still_missing and page_is_alive(page):
+            print(f"\n15s walk for {len(still_missing)} remaining missing parts: {still_missing}")
+            player_fl = page.frame_locator('iframe[src*="listen.libbyapp.com"]')
+            landed = max(max_part_number_seen, max(still_missing)) + 1
+            fill_gap_with_15s_skips(
+                page, player_fl, landed,
+                lo_px=None, skip_budget=MAX_GAP_SKIP_CLICKS, wait_sec=GAP_SKIP_WAIT_SEC,
+            )
+            final_missing = [p for p in missing_parts if p not in downloaded_parts]
+            if final_missing:
+                print(f"  Parts still missing after 15s walk: {final_missing}")
+            else:
+                print(f"  All parts successfully retrieved!")
+        elif still_missing:
+            print(f"  Player is gone; parts still missing: {still_missing}")
+
+    print("All download attempts complete.")
+
+    downloaded_files = sorted(
+        f for f in os.listdir(book_download_dir)
+        if f.lower().endswith('.mp3')
+    )
+    title_display = title_metadata.get('title') or selected_title
+    author_display = title_metadata.get('author_name') or selected_author
+    print(f"\nDownloaded \"{title_display}\" by {author_display} ({len(downloaded_files)} parts) to: {book_download_dir}")
+
+    part_count = len(downloaded_files)
+    reset_download_state()
+    return part_count
+
+
+def sign_in_to_libby(page, sync=False):
+    """Walk Libby's card sign-in on a fresh page and open the shelf.
+
+    Returns True when the shelf tab was reached, False when a step failed.
+    The interactive prompts only run when the saved config lacks an index.
+    """
+    # --- Step 1: Login to Libby ---
+    print("Navigating to Libby login page...")
+    page.goto("https://libbyapp.com/")
+    page.wait_for_load_state('networkidle') # Wait for initial page load
+    save_debug_screenshot(page, "01_initial_load.png")
+
+    # Click "Yes, I Have A Library Card" button
+    print("Clicking 'Yes, I Have A Library Card' button...")
+    try:
+        # Using triple double quotes for robustness
+        page.click("""button[role="button"]:has-text("Yes, I Have A Library Card")""")
+        page.wait_for_load_state('networkidle')
+        time.sleep(2) # Give a moment for the next page to load
+        save_debug_screenshot(page, "02_after_yes_card.png")
+    except PlaywrightTimeoutError:
+        print("Error: Could not find or click the 'Yes, I Have A Library Card' button. "
+              "The page might have changed or loaded unexpectedly.")
+        return False
+
+    # Click "Search For A Library" button
+    print("Clicking 'Search For A Library' button...")
+    try:
+        # Using triple double quotes for robustness
+        page.click("""button[role="button"]:has-text("Search For A Library")""")
+        page.wait_for_load_state('networkidle')
+        time.sleep(2) # Give a moment for the next page to load
+        save_debug_screenshot(page, "03_after_search_library.png")
+    except PlaywrightTimeoutError:
+        print("Error: Could not find or click the 'Search For A Library' button. "
+              "The page might have changed or loaded unexpectedly.")
+        return False
+
+    # Enter library name into search field
+    print(f"Entering library name: '{config['LIBRARY']}' into search field...")
+    try:
+        # Using the provided HTML, the input has id="shibui-form-input-control-0001"
+        # and placeholder="Search…". The ID is the most reliable selector.
+        page.fill('#shibui-form-input-control-0001', config['LIBRARY'])
+        page.wait_for_load_state('networkidle')
+        time.sleep(3) # Give time for search results to load
+        save_debug_screenshot(page, "04_after_library_search_input.png")
+    except PlaywrightTimeoutError:
+        print("Error: Could not find or fill the library search input field. "
+              "Please inspect the selector.")
+        return False
+
+    # --- Poll user for library selection from search results ---
+    print("\nSearching for your library...")
+    try:
+        # Wait for search results to appear.
+        # The HTML shows button.library-autocomplete-result elements.
+        page.wait_for_selector('button.library-autocomplete-result', timeout=PLAYWRIGHT_TIMEOUT_MS)
+
+        library_result_elements = page.locator('button.library-autocomplete-result').all()
+        library_names = []
+        for i, element in enumerate(library_result_elements):
+            # Extract the text from h2 (system name) and h3 (branch name)
+            system_name_element = element.locator('h2.library-branch-details-system-name').first
+            branch_name_element = element.locator('h3.library-branch-details-branch-name').first
+
+            full_name = ""
+            if system_name_element:
+                full_name += system_name_element.text_content().strip()
+            if branch_name_element:
+                branch_text = branch_name_element.text_content().strip()
+                if full_name and branch_text: # If both exist, combine with a separator
+                    full_name += f" ({branch_text})"
+                elif branch_text: # If only branch name exists
+                    full_name += branch_text
+
+            if full_name:
+                library_names.append(full_name)
+
+        if not library_names:
+            print("No libraries found matching your search term.")
+            return False
+
+        print("Found the following libraries:")
+        for i, name in enumerate(library_names):
+            print(f"{i+1}. {name}")
+
+        # If the option index is not in config or invalid, prompt the user
+        if 'LIBRARY_SEARCH_RESULT_INDEX' not in config or \
+           not (0 <= config['LIBRARY_SEARCH_RESULT_INDEX'] < len(library_names)):
+            while True:
+                try:
+                    choice = input("Enter the number of your library from the list: ")
+                    choice_index = int(choice) - 1
+                    if 0 <= choice_index < len(library_names):
+                        config['LIBRARY_SEARCH_RESULT_INDEX'] = choice_index
+                        save_config(config) # Save the selected index
+                        break
+                    else:
+                        print("Invalid choice. Please enter a number from the list.")
+                except ValueError:
+                    print("Invalid input. Please enter a number.")
+        else:
+            print(f"Using saved library search result option: {library_names[config['LIBRARY_SEARCH_RESULT_INDEX']]}")
+
+        # Click the corresponding library result
+        # We use the locator directly with nth() to click the specific element
+        library_result_elements[config['LIBRARY_SEARCH_RESULT_INDEX']].click()
+        page.wait_for_load_state('networkidle')
+        time.sleep(3)
+        screenshot_filename = f"05_after_select_library_from_results_{config['LIBRARY_SEARCH_RESULT_INDEX']+1}.png"
+        save_debug_screenshot(page, screenshot_filename)
+
+    except PlaywrightTimeoutError:
+        print("Error: Library search results did not appear in time or selector is incorrect.")
+        return False
+    except Exception as e:
+        print(f"An error occurred while selecting library from search results: {e}")
+        return False
+
+    # Click "Sign In With My Card" button
+    print("Clicking 'Sign In With My Card' button...")
+    try:
+        # Using triple double quotes for robustness
+        page.click("""button[role="button"]:has-text("Sign In With My Card")""")
+        page.wait_for_load_state('networkidle')
+        time.sleep(2) # Give a moment for the next page to load
+        save_debug_screenshot(page, "06_after_sign_in_with_card.png")
+    except PlaywrightTimeoutError:
+        print("Error: Could not find or click the 'Sign In With My Card' button. "
+              "The page might have changed or loaded unexpectedly.")
+        return False
+
+    # --- Handle library card usage option ---
+    print("\nHandling 'Where do you use your library card?' option...")
+    try:
+        # Wait for the options to be visible
+        page.wait_for_selector('.auth-ils-list button', timeout=PLAYWRIGHT_TIMEOUT_MS)
+
+        # Get all library choice buttons
+        library_choice_buttons = page.locator('.auth-ils-list button').all()
+        options_text = []
+        option_buttons = []
+        for i, button in enumerate(library_choice_buttons):
+            # inner_text() keeps line breaks between child elements (e.g. the
+            # option name and a "Recommended choice." badge); join them visibly.
+            text = button.inner_text().strip()
+            if text: # Only add non-empty text
+                text = ' — '.join(line.strip() for line in text.splitlines() if line.strip())
+                options_text.append(text)
+                option_buttons.append(button)
+
+        if not options_text:
+            print("No library card usage options found on the page.")
+            return False
+
+        # If the option index is not in config or invalid, list the options and prompt the user
+        if 'LIBRARY_CARD_USAGE_OPTION_INDEX' not in config or \
+           not (0 <= config['LIBRARY_CARD_USAGE_OPTION_INDEX'] < len(options_text)):
+            print("Where do you use your library card?")
+            for i, option in enumerate(options_text):
+                print(f"{i+1}. {option}")
+            while True:
+                try:
+                    choice = input("Enter the number of your choice: ")
+                    choice_index = int(choice) - 1
+                    if 0 <= choice_index < len(options_text):
+                        config['LIBRARY_CARD_USAGE_OPTION_INDEX'] = choice_index
+                        save_config(config) # Save the selected index
+                        break
+                    else:
+                        print("Invalid choice. Please enter a number from the list.")
+                except ValueError:
+                    print("Invalid input. Please enter a number.")
+        else:
+            print(f"Using saved library card usage option: {options_text[config['LIBRARY_CARD_USAGE_OPTION_INDEX']]}")
+
+        # Click the corresponding button based on the stored/selected index
+        option_buttons[config['LIBRARY_CARD_USAGE_OPTION_INDEX']].click(timeout=PLAYWRIGHT_TIMEOUT_MS)
+        try:
+            page.wait_for_load_state('networkidle', timeout=PLAYWRIGHT_TIMEOUT_MS)
+        except PlaywrightTimeoutError:
+            print("Note: network did not go idle after selecting card usage option; continuing anyway.")
+        time.sleep(3)
+        # Fix: Separated f-string for filename from os.path.join
+        filename = f"07_after_select_card_usage_{config['LIBRARY_CARD_USAGE_OPTION_INDEX']+1}.png"
+        save_debug_screenshot(page, filename)
+
+    except PlaywrightTimeoutError as e:
+        print(f"Error: timed out during library card usage option step: {e}")
+        return False
+    except Exception as e:
+        print(f"An error occurred while handling library card usage options: {e}")
+        return False
+
+    # Enter library card number
+    print(format_card_entry_log(config['LIBRARY_CARD_NUMBER']))
+    try:
+        # Using the provided HTML, the input has id="shibui-form-input-control-0002"
+        # and placeholder="Search…". The ID is the most reliable selector.
+        page.fill('#shibui-form-input-control-0002', config['LIBRARY_CARD_NUMBER'])
+        page.wait_for_load_state('networkidle')
+        time.sleep(3) # Give time for search results to load (search happens automatically)
+        save_debug_screenshot(page, "08_after_card_number_input.png")
+    except PlaywrightTimeoutError:
+        print("Error: Could not find or fill the library card number field. "
+              "Please inspect the selector.")
+        return False
+
+    # Click "Next" button
+    print("Clicking 'Next' button...")
+    try:
+        # Using triple double quotes for robustness
+        page.click("""button[role="button"]:has-text("Next")""")
+        page.wait_for_load_state('networkidle')
+        time.sleep(2) # Give a moment for the next page to load
+        save_debug_screenshot(page, "09_after_card_number_next.png")
+    except PlaywrightTimeoutError:
+        print("Error: Could not find or click the 'Next' button. "
+              "The page might have changed or loaded unexpectedly.")
+        return False
+
+    # Enter PIN
+    print(format_pin_entry_log())
+    try:
+        # Using the provided HTML, the input has id="shibui-form-input-control-0003"
+        # and placeholder="Search…". The ID is the most reliable selector.
+        page.fill('#shibui-form-input-control-0003', config['LIBBY_PASSWORD'])
+        page.wait_for_load_state('networkidle')
+        time.sleep(3) # Give time for search results to load (search happens automatically)
+        save_debug_screenshot(page, "10_after_pin_input.png")
+    except PlaywrightTimeoutError:
+        print("Error: Could not find or fill the PIN field. "
+              "Please inspect the selector.")
+        return False
+
+    # Click Sign In button
+    print("Attempting to log in...")
+    try:
+        # Using triple double quotes for robustness
+        page.click("""button[role="button"]:has-text("Sign In")""")
+        page.wait_for_load_state('networkidle')
+        time.sleep(2) # Give a moment for the next page to load
+        save_debug_screenshot(page, "11_after_final_sign_in.png")
+    except PlaywrightTimeoutError:
+        print("Error: Could not find or click the 'Sign In' button. "
+              "The page might have changed or loaded unexpectedly.")
+        return False
+
+    # Click "Next" button (This might be a final confirmation after successful login)
+    print("Clicking 'Next' button (post-login confirmation)...")
+    try:
+        # Using triple double quotes for robustness
+        page.click("""button[role="button"]:has-text("Next")""", timeout=5000) # Shorter timeout for optional button
+        page.wait_for_load_state('networkidle')
+        time.sleep(2)
+        save_debug_screenshot(page, "12_after_post_login_next.png")
+    except PlaywrightTimeoutError:
+        print("No 'Next' button found after login, proceeding.")
+    except Exception as e:
+        print(f"An unexpected error occurred clicking post-login 'Next': {e}")
+
+
+    page.wait_for_load_state('networkidle', timeout=PLAYWRIGHT_TIMEOUT_MS)
+    print("Login attempt complete. Checking if logged in...")
+    save_debug_screenshot(page, "13_after_login_complete.png")
+
+    # --- Step 2: Navigate to Audiobook ---
+    print("Navigating to audiobook section...")
+
+    # First, navigate to the "Shelf" or "Loans" section.
+    print("Clicking 'Shelf' button in footer navigation...")
+    try:
+        page.click('#footer-nav-shelf')
+        page.wait_for_load_state('networkidle')
+        time.sleep(2) # Short pause for UI to settle
+        save_debug_screenshot(page, "14_on_shelf_page.png")
+    except PlaywrightTimeoutError:
+        print("Error: Could not find or click the 'Shelf' button. "
+              "The footer navigation might have changed or not loaded.")
+        return False
+    return True
+
+
+def run(sync=False, audiobooks_root=None, recheck_days=30, limit=None, headless=False, extra_launch_args=()):
+    """Main function to execute the automation script.
+
+    sync=True polls Goodreads and does not prompt. Interactive mode (the shelf
+    menu) runs when sync is false (headless and extra_launch_args are its screen
+    choices; see choose_display). Interactive mode takes a per-book claim while it
+    downloads, and skips a book the sync loop is working on. audiobooks_root overrides the output folder
+    for this process (see resolve_audiobooks_root). recheck_days is how long
+    to wait before searching again for a title the library does not carry.
+    """
     global config # Declare that we are using the global config variable
 
     # Load configuration at the start
-    config = load_config()
+    config = load_config(interactive=not sync, cli_audiobooks_root=audiobooks_root)
+    if sync:
+        from libby_sync import sync_config_problems
+        problems = sync_config_problems(config)
+        if problems:
+            print("Sync mode needs a saved config. Nothing was prompted.")
+            for problem in problems:
+                print(f"  - {problem}")
+            return 2
+
+    download_dir = config.get('DOWNLOAD_DIRECTORY')
+    if download_dir and not os.path.exists(download_dir):
+        os.makedirs(download_dir)
+        print(f"Created download directory: {download_dir}")
 
     # Playwright Browser Settings - now uses HEADLESS_MODE from config
-    HEADLESS_MODE = False # Keep this as False for debugging, can be moved to config later if desired
+    HEADLESS_MODE = bool(headless) # False shows Chrome on the chosen screen
 
     # Initialize Playwright with the stealth plugin
     with Stealth().use_sync(sync_playwright()) as p:
         browser = None # Initialize browser to None for proper cleanup in finally block
-        try:
+        launch_args = {
+            "headless": HEADLESS_MODE,
+            "args": ["--no-sandbox", "--disable-setuid-sandbox"] + list(extra_launch_args or ()),
+            "channel": "chrome" # Explicitly request the branded Chrome channel
+        }
+
+        def _open_signed_in_page():
+            """Launch Chrome, attach the capture handlers, sign in. Returns (browser, page)."""
             print("Launching browser...")
-            launch_args = {
-                "headless": HEADLESS_MODE,
-                "args": ["--no-sandbox", "--disable-setuid-sandbox"],
-                "channel": "chrome" # Explicitly request the branded Chrome channel
-            }
-
-            browser = p.chromium.launch(**launch_args)
-            page = browser.new_page()
-            page.set_default_timeout(PLAYWRIGHT_TIMEOUT_MS)
-            page.set_default_navigation_timeout(PLAYWRIGHT_TIMEOUT_MS)
-
-            # Attach the request handler
-            page.on("request", handle_request)
-
-            # --- Step 1: Login to Libby ---
-            print("Navigating to Libby login page...")
-            page.goto("https://libbyapp.com/")
-            page.wait_for_load_state('networkidle') # Wait for initial page load
-            screenshot_path = os.path.join(config['DOWNLOAD_DIRECTORY'], "01_initial_load.png")
-            page.screenshot(path=screenshot_path)
-
-            # Click "Yes, I Have A Library Card" button
-            print("Clicking 'Yes, I Have A Library Card' button...")
+            new_browser = p.chromium.launch(**launch_args)
             try:
-                # Using triple double quotes for robustness
-                page.click("""button[role="button"]:has-text("Yes, I Have A Library Card")""")
-                page.wait_for_load_state('networkidle')
-                time.sleep(2) # Give a moment for the next page to load
-                screenshot_path = os.path.join(config['DOWNLOAD_DIRECTORY'], "02_after_yes_card.png")
-                page.screenshot(path=screenshot_path)
-            except PlaywrightTimeoutError:
-                print("Error: Could not find or click the 'Yes, I Have A Library Card' button. "
-                      "The page might have changed or loaded unexpectedly.")
-                return
-
-            # Click "Search For A Library" button
-            print("Clicking 'Search For A Library' button...")
-            try:
-                # Using triple double quotes for robustness
-                page.click("""button[role="button"]:has-text("Search For A Library")""")
-                page.wait_for_load_state('networkidle')
-                time.sleep(2) # Give a moment for the next page to load
-                screenshot_path = os.path.join(config['DOWNLOAD_DIRECTORY'], "03_after_search_library.png")
-                page.screenshot(path=screenshot_path)
-            except PlaywrightTimeoutError:
-                print("Error: Could not find or click the 'Search For A Library' button. "
-                      "The page might have changed or loaded unexpectedly.")
-                return
-
-            # Enter library name into search field
-            print(f"Entering library name: '{config['LIBRARY']}' into search field...")
-            try:
-                # Using the provided HTML, the input has id="shibui-form-input-control-0001"
-                # and placeholder="Search…". The ID is the most reliable selector.
-                page.fill('#shibui-form-input-control-0001', config['LIBRARY'])
-                page.wait_for_load_state('networkidle')
-                time.sleep(3) # Give time for search results to load
-                screenshot_path = os.path.join(config['DOWNLOAD_DIRECTORY'], "04_after_library_search_input.png")
-                page.screenshot(path=screenshot_path)
-            except PlaywrightTimeoutError:
-                print("Error: Could not find or fill the library search input field. "
-                      "Please inspect the selector.")
-                return
-
-            # --- Poll user for library selection from search results ---
-            print("\nSearching for your library...")
-            try:
-                # Wait for search results to appear.
-                # The HTML shows button.library-autocomplete-result elements.
-                page.wait_for_selector('button.library-autocomplete-result', timeout=PLAYWRIGHT_TIMEOUT_MS)
-
-                library_result_elements = page.locator('button.library-autocomplete-result').all()
-                library_names = []
-                for i, element in enumerate(library_result_elements):
-                    # Extract the text from h2 (system name) and h3 (branch name)
-                    system_name_element = element.locator('h2.library-branch-details-system-name').first
-                    branch_name_element = element.locator('h3.library-branch-details-branch-name').first
-
-                    full_name = ""
-                    if system_name_element:
-                        full_name += system_name_element.text_content().strip()
-                    if branch_name_element:
-                        branch_text = branch_name_element.text_content().strip()
-                        if full_name and branch_text: # If both exist, combine with a separator
-                            full_name += f" ({branch_text})"
-                        elif branch_text: # If only branch name exists
-                            full_name += branch_text
-
-                    if full_name:
-                        library_names.append(full_name)
-
-                if not library_names:
-                    print("No libraries found matching your search term.")
-                    return
-
-                print("Found the following libraries:")
-                for i, name in enumerate(library_names):
-                    print(f"{i+1}. {name}")
-
-                # If the option index is not in config or invalid, prompt the user
-                if 'LIBRARY_SEARCH_RESULT_INDEX' not in config or \
-                   not (0 <= config['LIBRARY_SEARCH_RESULT_INDEX'] < len(library_names)):
-                    while True:
-                        try:
-                            choice = input("Enter the number of your library from the list: ")
-                            choice_index = int(choice) - 1
-                            if 0 <= choice_index < len(library_names):
-                                config['LIBRARY_SEARCH_RESULT_INDEX'] = choice_index
-                                save_config(config) # Save the selected index
-                                break
-                            else:
-                                print("Invalid choice. Please enter a number from the list.")
-                        except ValueError:
-                            print("Invalid input. Please enter a number.")
-                else:
-                    print(f"Using saved library search result option: {library_names[config['LIBRARY_SEARCH_RESULT_INDEX']]}")
-
-                # Click the corresponding library result
-                # We use the locator directly with nth() to click the specific element
-                library_result_elements[config['LIBRARY_SEARCH_RESULT_INDEX']].click()
-                page.wait_for_load_state('networkidle')
-                time.sleep(3)
-                screenshot_filename = f"05_after_select_library_from_results_{config['LIBRARY_SEARCH_RESULT_INDEX']+1}.png"
-                screenshot_path = os.path.join(config['DOWNLOAD_DIRECTORY'], screenshot_filename)
-                page.screenshot(path=screenshot_path)
-
-            except PlaywrightTimeoutError:
-                print("Error: Library search results did not appear in time or selector is incorrect.")
-                return
-            except Exception as e:
-                print(f"An error occurred while selecting library from search results: {e}")
-                return
-
-            # Click "Sign In With My Card" button
-            print("Clicking 'Sign In With My Card' button...")
-            try:
-                # Using triple double quotes for robustness
-                page.click("""button[role="button"]:has-text("Sign In With My Card")""")
-                page.wait_for_load_state('networkidle')
-                time.sleep(2) # Give a moment for the next page to load
-                screenshot_path = os.path.join(config['DOWNLOAD_DIRECTORY'], "06_after_sign_in_with_card.png")
-                page.screenshot(path=screenshot_path)
-            except PlaywrightTimeoutError:
-                print("Error: Could not find or click the 'Sign In With My Card' button. "
-                      "The page might have changed or loaded unexpectedly.")
-                return
-
-            # --- Handle library card usage option ---
-            print("\nHandling 'Where do you use your library card?' option...")
-            try:
-                # Wait for the options to be visible
-                page.wait_for_selector('.auth-ils-list button', timeout=PLAYWRIGHT_TIMEOUT_MS)
-
-                # Get all library choice buttons
-                library_choice_buttons = page.locator('.auth-ils-list button').all()
-                options_text = []
-                option_buttons = []
-                for i, button in enumerate(library_choice_buttons):
-                    # inner_text() keeps line breaks between child elements (e.g. the
-                    # option name and a "Recommended choice." badge); join them visibly.
-                    text = button.inner_text().strip()
-                    if text: # Only add non-empty text
-                        text = ' — '.join(line.strip() for line in text.splitlines() if line.strip())
-                        options_text.append(text)
-                        option_buttons.append(button)
-
-                if not options_text:
-                    print("No library card usage options found on the page.")
-                    return
-
-                # If the option index is not in config or invalid, list the options and prompt the user
-                if 'LIBRARY_CARD_USAGE_OPTION_INDEX' not in config or \
-                   not (0 <= config['LIBRARY_CARD_USAGE_OPTION_INDEX'] < len(options_text)):
-                    print("Where do you use your library card?")
-                    for i, option in enumerate(options_text):
-                        print(f"{i+1}. {option}")
-                    while True:
-                        try:
-                            choice = input("Enter the number of your choice: ")
-                            choice_index = int(choice) - 1
-                            if 0 <= choice_index < len(options_text):
-                                config['LIBRARY_CARD_USAGE_OPTION_INDEX'] = choice_index
-                                save_config(config) # Save the selected index
-                                break
-                            else:
-                                print("Invalid choice. Please enter a number from the list.")
-                        except ValueError:
-                            print("Invalid input. Please enter a number.")
-                else:
-                    print(f"Using saved library card usage option: {options_text[config['LIBRARY_CARD_USAGE_OPTION_INDEX']]}")
-
-                # Click the corresponding button based on the stored/selected index
-                option_buttons[config['LIBRARY_CARD_USAGE_OPTION_INDEX']].click(timeout=PLAYWRIGHT_TIMEOUT_MS)
+                new_page = new_browser.new_page()
+                new_page.set_default_timeout(PLAYWRIGHT_TIMEOUT_MS)
+                new_page.set_default_navigation_timeout(PLAYWRIGHT_TIMEOUT_MS)
+                # Attach the request handler
+                new_page.on("request", handle_request)
+                new_page.on("response", capture_spine_urls_from_response)
+                if not sign_in_to_libby(new_page, sync=sync):
+                    raise LibbySignInError('Libby sign-in did not reach the shelf')
+                return new_browser, new_page
+            except Exception:
                 try:
-                    page.wait_for_load_state('networkidle', timeout=PLAYWRIGHT_TIMEOUT_MS)
-                except PlaywrightTimeoutError:
-                    print("Note: network did not go idle after selecting card usage option; continuing anyway.")
-                time.sleep(3)
-                # Fix: Separated f-string for filename from os.path.join
-                filename = f"07_after_select_card_usage_{config['LIBRARY_CARD_USAGE_OPTION_INDEX']+1}.png"
-                screenshot_path = os.path.join(config['DOWNLOAD_DIRECTORY'], filename)
-                page.screenshot(path=screenshot_path)
+                    new_browser.close()
+                except Exception:
+                    pass
+                raise
 
-            except PlaywrightTimeoutError as e:
-                print(f"Error: timed out during library card usage option step: {e}")
-                return
+        if sync:
+            session = BrowserSession(_open_signed_in_page)
+            try:
+                session.start()
             except Exception as e:
-                print(f"An error occurred while handling library card usage options: {e}")
-                return
-
-            # Enter library card number
-            print(f"Entering library card number: '{config['LIBRARY_CARD_NUMBER']}' into Card Number field...")
+                print(f"Could not start a signed-in Libby session: {e}")
+                session.close()
+                return EXIT_BROWSER_FAILED
+            from libby_sync import sync_goodreads_to_libby
             try:
-                # Using the provided HTML, the input has id="shibui-form-input-control-0002"
-                # and placeholder="Search…". The ID is the most reliable selector.
-                page.fill('#shibui-form-input-control-0002', config['LIBRARY_CARD_NUMBER'])
-                page.wait_for_load_state('networkidle')
-                time.sleep(3) # Give time for search results to load (search happens automatically)
-                screenshot_path = os.path.join(config['DOWNLOAD_DIRECTORY'], "08_after_card_number_input.png")
-                page.screenshot(path=screenshot_path)
-            except PlaywrightTimeoutError:
-                print("Error: Could not find or fill the library card number field. "
-                      "Please inspect the selector.")
-                return
+                return sync_goodreads_to_libby(
+                    session.page, recheck_days=recheck_days, config=config, limit=limit,
+                    session=session,
+                )
+            finally:
+                session.close()
+                print("Script finished.")
 
-            # Click "Next" button
-            print("Clicking 'Next' button...")
+        try:
             try:
-                # Using triple double quotes for robustness
-                page.click("""button[role="button"]:has-text("Next")""")
-                page.wait_for_load_state('networkidle')
-                time.sleep(2) # Give a moment for the next page to load
-                screenshot_path = os.path.join(config['DOWNLOAD_DIRECTORY'], "09_after_card_number_next.png")
-                page.screenshot(path=screenshot_path)
-            except PlaywrightTimeoutError:
-                print("Error: Could not find or click the 'Next' button. "
-                      "The page might have changed or loaded unexpectedly.")
-                return
-
-            # Enter PIN
-            print(f"Entering PIN: *********** into PIN field...")
-            try:
-                # Using the provided HTML, the input has id="shibui-form-input-control-0003"
-                # and placeholder="Search…". The ID is the most reliable selector.
-                page.fill('#shibui-form-input-control-0003', config['LIBBY_PASSWORD'])
-                page.wait_for_load_state('networkidle')
-                time.sleep(3) # Give time for search results to load (search happens automatically)
-                screenshot_path = os.path.join(config['DOWNLOAD_DIRECTORY'], "10_after_pin_input.png")
-                page.screenshot(path=screenshot_path)
-            except PlaywrightTimeoutError:
-                print("Error: Could not find or fill the PIN field. "
-                      "Please inspect the selector.")
-                return
-
-            # Click Sign In button
-            print("Attempting to log in...")
-            try:
-                # Using triple double quotes for robustness
-                page.click("""button[role="button"]:has-text("Sign In")""")
-                page.wait_for_load_state('networkidle')
-                time.sleep(2) # Give a moment for the next page to load
-                screenshot_path = os.path.join(config['DOWNLOAD_DIRECTORY'], "11_after_final_sign_in.png")
-                page.screenshot(path=screenshot_path)
-            except PlaywrightTimeoutError:
-                print("Error: Could not find or click the 'Sign In' button. "
-                      "The page might have changed or loaded unexpectedly.")
-                return
-
-            # Click "Next" button (This might be a final confirmation after successful login)
-            print("Clicking 'Next' button (post-login confirmation)...")
-            try:
-                # Using triple double quotes for robustness
-                page.click("""button[role="button"]:has-text("Next")""", timeout=5000) # Shorter timeout for optional button
-                page.wait_for_load_state('networkidle')
-                time.sleep(2)
-                screenshot_path = os.path.join(config['DOWNLOAD_DIRECTORY'], "12_after_post_login_next.png")
-                page.screenshot(path=screenshot_path)
-            except PlaywrightTimeoutError:
-                print("No 'Next' button found after login, proceeding.")
-            except Exception as e:
-                print(f"An unexpected error occurred clicking post-login 'Next': {e}")
-
-
-            page.wait_for_load_state('networkidle', timeout=PLAYWRIGHT_TIMEOUT_MS)
-            print("Login attempt complete. Checking if logged in...")
-            screenshot_path = os.path.join(config['DOWNLOAD_DIRECTORY'], "13_after_login_complete.png")
-            page.screenshot(path=screenshot_path)
-
-            # --- Step 2: Navigate to Audiobook ---
-            print("Navigating to audiobook section...")
-
-            # First, navigate to the "Shelf" or "Loans" section.
-            print("Clicking 'Shelf' button in footer navigation...")
-            try:
-                page.click('#footer-nav-shelf')
-                page.wait_for_load_state('networkidle')
-                time.sleep(2) # Short pause for UI to settle
-                screenshot_path = os.path.join(config['DOWNLOAD_DIRECTORY'], "14_on_shelf_page.png")
-                page.screenshot(path=screenshot_path)
-            except PlaywrightTimeoutError:
-                print("Error: Could not find or click the 'Shelf' button. "
-                      "The footer navigation might have changed or not loaded.")
-                return
+                browser, page = _open_signed_in_page()
+            except LibbySignInError as e:
+                print(f"{e}.")
+                return None
 
             base_download_dir = config['DOWNLOAD_DIRECTORY']
             downloaded_this_session = []
+            menu_claim = None
 
             while True:
                 # --- Prompt user for audiobook selection on the shelf ---
@@ -1770,7 +5215,8 @@ def run():
                 try:
                     # Only audiobook tiles can be opened in the Libby player. Ebook loans use
                     # "Read With..." and are listed separately so users know why a title is missing.
-                    page.wait_for_selector('.title-list-tiles .title-tile', timeout=PLAYWRIGHT_TIMEOUT_MS)
+                    if not wait_for_shelf_ready(page):
+                        raise PlaywrightTimeoutError('shelf was not ready')
     
                     audiobook_titles, audiobook_authors, tile_indices = collect_available_audiobook_loans(
                         page, downloaded_this_session
@@ -1966,6 +5412,24 @@ def run():
                                     )
                                     selected_tile = audiobook_loan_tiles(page).nth(tile_indices[choice_index])
     
+                    menu_ids = []
+                    if selected_tile is not None:
+                        try:
+                            menu_ids = [extract_title_id_from_tile(selected_tile)]
+                        except Exception:
+                            menu_ids = []
+                    menu_claim, busy_message = claim_book_for_hands_on(
+                        'interactive', selected_title, selected_author, media_ids=menu_ids,
+                    )
+                    if menu_claim is None:
+                        print(busy_message)
+                        downloaded_this_session.append(selected_title)
+                        navigate_to_shelf(page, base_download_dir)
+                        continue
+                    claim_log(f"interactive mode claimed '{selected_title}'.")
+                    warn_if_known('interactive mode', selected_title, selected_author,
+                                  media_ids=[m for m in menu_ids if m])
+
                     if opened_from_borrow_success:
                         title_metadata = {
                             'title': selected_title,
@@ -2027,8 +5491,7 @@ def run():
                         pass  # Libby's SPA often never reaches networkidle; the player still loads
                     time.sleep(3)
                     filename = f"15_after_open_audiobook_button_{book_folder_name.replace(' ', '_')}.png"
-                    screenshot_path = os.path.join(config['DOWNLOAD_DIRECTORY'], filename)
-                    page.screenshot(path=screenshot_path)
+                    save_debug_screenshot(page, filename)
     
                 except PlaywrightTimeoutError as e:
                     print(f"Error: Timed out while opening the selected audiobook on the shelf: {e}")
@@ -2037,444 +5500,18 @@ def run():
                     print(f"An error occurred while listing/selecting audiobooks: {e}")
                     return
     
-                print("Audiobook player opened. Rewinding to beginning...")
-                time.sleep(5)
-                save_snapshot(page, "player_opened")
-                screenshot_path = os.path.join(config['DOWNLOAD_DIRECTORY'], "16_after_audiobook_detail_load.png")
-                page.screenshot(path=screenshot_path)
-    
-                # Navigate to the beginning of the book so the forward pass starts from Part 1.
-                # Recording is gated to strict ascending order (see handle_request), so the
-                # resume position that loaded above was ignored; Part 1 will be the first part
-                # accepted once the rewind navigation triggers it.
-                global downloads_enabled, _latest_libby_part_number_trigger
-                try:
-                    player_frame_init = page.frame_locator('iframe[src*="listen.libbyapp.com"]')
-                    # Wait for the player to be ready before rewinding, keyed on the Next Chapter
-                    # button. That button is present throughout the book, whereas Previous Chapter
-                    # is hidden at the very start - so waiting on Previous Chapter would stall for
-                    # the full timeout whenever the book opens at/near the beginning.
-                    try:
-                        player_frame_init.locator('button[aria-label*="Next Chapter"]').first.wait_for(state='visible', timeout=PLAYWRIGHT_TIMEOUT_MS)
-                    except PlaywrightTimeoutError:
-                        print("Warning: player controls did not become visible within 60s; rewind may fail.")
-    
-                    # The initial auto-load (resume position + manifest traffic) is done. Enable
-                    # the handler now so the rewind navigation's Part 1 trigger is the first
-                    # thing captured - not the mid-book resume position that loaded above.
-                    downloads_enabled = True
-                    print("Rewind step reached: request handler enabled, capturing from Part 1 onward.")
-    
-                    # If Libby shows a "Recent place" history-back button pointing near the
-                    # start of the book, click it to jump straight there instead of stepping
-                    # back one chapter at a time.
-                    try:
-                        back_btn = player_frame_init.locator('button.history-bar-back-button')
-                        if back_btn.count() > 0 and back_btn.first.is_visible():
-                            place_text = back_btn.first.locator('.place-phrase-visual').first.text_content().strip()
-                            total_sec = 0
-                            for segment in place_text.split(':'):
-                                total_sec = total_sec * 60 + int(segment)
-                            if total_sec == 0:
-                                print(f"History-back button offers recent place {place_text}; jumping straight to it.")
-                                back_btn.first.click(timeout=3000)
-                                time.sleep(3)
-                            else:
-                                print(f"History-back button present but points to {place_text}; ignoring it.")
-                    except Exception as e:
-                        print(f"History-back shortcut not used: {e}")
-    
-                    for rewind_i in range(300):
-                        try:
-                            click_prev_chapter(player_frame_init, timeout=2000)
-                            time.sleep(0.5)
-                        except (PlaywrightTimeoutError, Exception):
-                            print(f"Reached beginning of book after {rewind_i} Previous Chapter clicks.")
-                            break
-                    time.sleep(3)
-                except Exception as e:
-                    print(f"Error rewinding to beginning: {e}")
-    
-                # --- Step 3: Player Control and Forward Part Discovery ---
-                initial_parts_count = len(downloaded_parts)
-                no_new_parts_count = 0
-                MAX_NO_NEW_PARTS_ITERATIONS = 10 # Stop if no new parts found for this many clicks
-                MAX_FORWARD_CLICKS = 500 # Safety limit for forward clicks
-    
-                MAX_SEEK_PROBES = 20          # Binary-search probes per missing part (resolution ~1/2^20 of the slider)
-                SEEK_TRIGGER_TIMEOUT_SEC = 12  # Max wait for a fresh part trigger after a seek probe (the player defers loading after rapid scrubs)
-                MAX_GAP_SKIP_CLICKS = 200     # Fallback 15s-skip budget floor when no seek slider is found
-                GAP_SKIP_WAIT_SEC = 2         # Wait after each seek/skip for the part trigger to fire
-    
-                for i in range(MAX_FORWARD_CLICKS):
-                    current_parts_count = len(downloaded_parts)
-                    expected_next_part = next_expected_part()  # Next part we still need, in order
-                    print(f"Forward pass iteration {i+1}. Current parts downloaded: {current_parts_count} (expect next part {expected_next_part})")
-    
-                    # Advance with the "Next Chapter" button only (aria-label match). This has
-                    # proven reliable; the old fallback selectors (chapter-bar-next-button,
-                    # 15s-skip, JS clicks) were removed because they stay present-but-hidden at
-                    # the end of the book and kept the loop "advancing" forever.
-                    player_frame = page.frame_locator('iframe[src*="listen.libbyapp.com"]')
-                    next_chapter_btn = player_frame.locator('button[aria-label*="Next Chapter"]')
-    
-                    # Log the button's state every iteration so its behaviour (especially at the
-                    # end of the book, where it becomes present-but-hidden) is always visible.
-                    nc_count = -1
-                    nc_visible = False
-                    nc_aria = None
-                    nc_bbox = None
-                    try:
-                        nc_count = next_chapter_btn.count()
-                        if nc_count > 0:
-                            first_btn = next_chapter_btn.first
-                            nc_visible = first_btn.is_visible()
-                            nc_aria = first_btn.get_attribute('aria-label')
-                            nc_bbox = first_btn.bounding_box()
-                    except Exception as e:
-                        print(f"  [next-chapter] error reading button metadata: {e}")
-                    print(f"  [next-chapter] count={nc_count} visible={nc_visible} aria-label={nc_aria!r} bbox={nc_bbox}")
-    
-                    # End of book: the Next Chapter button is gone or no longer visible (it stays
-                    # in the DOM but hidden on the last chapter). Playback never reaches the true
-                    # audio end via chapter skips, so this - not the play button's "The End"
-                    # text - is our stop signal.
-                    if nc_count == 0 or not nc_visible:
-                        print("End of book detected: 'Next Chapter' button is not present/visible. Stopping forward pass.")
-                        save_snapshot(page, "end_of_book")
-                        break
-    
-                    button_found = False
-                    try:
-                        next_chapter_btn.first.click(timeout=2000)
-                        print("  Clicked Next Chapter.")
-                        button_found = True
-                        time.sleep(5)
-                    except (PlaywrightTimeoutError, Exception) as e:
-                        print(f"  Next Chapter click failed despite being visible: {e}")
-                        break # Treat an unclickable button as end of book
-    
-                    # Gap recovery: chapters can span multiple audio parts, so a Next
-                    # Chapter jump can skip over the start of a part entirely (e.g. it lands
-                    # on Part 6 while Part 5 was never played). Because recording is gated to
-                    # ascending order, the skipped part simply never got accepted: the next
-                    # expected part is still missing even though we've now seen a higher part.
-                    # When that happens, step back chapter-by-chapter until the player is
-                    # positioned BEFORE the missing part, then advance in 15s steps; each
-                    # skipped part triggers in order and is accepted as we pass through it.
-                    if button_found:
-                        time.sleep(2)  # let the part trigger from the chapter jump arrive
-                        landed = _last_seen_part  # highest part the player has reached so far
-                        missing_part = expected_next_part
-                        if landed > missing_part:
-                            print(f"Gap detected: player reached Part {landed} but Part {missing_part} was skipped. Stepping back to before Part {missing_part}...")
-                            save_snapshot(page, f"gap_recovery_part{missing_part}")
-                            player_frame = page.frame_locator('iframe[src*="listen.libbyapp.com"]')
-                            # We're sitting at the overshoot chapter's start right now: the
-                            # missing part's boundary lies BEFORE this tape position. Record it
-                            # as the upper bound for the seek search below.
-                            gap_hi_px = tape_position_px(player_frame)
-    
-                            # Step back one chapter at a time until the player lands on a part
-                            # earlier than the one we're missing (a single chapter back is often
-                            # not enough - the skipped part can start several chapters earlier).
-                            MAX_BACK_CHAPTERS = 15
-                            back_clicks = 0
-                            while back_clicks < MAX_BACK_CHAPTERS:
-                                try:
-                                    click_prev_chapter(player_frame, timeout=3000)
-                                except (PlaywrightTimeoutError, Exception) as e:
-                                    print(f"  Reached start of book while stepping back ({e}).")
-                                    break
-                                back_clicks += 1
-                                time.sleep(2)
-                                if _last_seen_part and _last_seen_part < missing_part:
-                                    print(f"  Stepped back {back_clicks} chapter(s) to Part {_last_seen_part}; now scanning forward for Part {missing_part}.")
-                                    break
-                            else:
-                                print(f"  Stepped back {back_clicks} chapters (cap reached); scanning forward from here.")
-    
-                            # Binary-search the seekometer tape for the missing part(s).
-                            # The tape is time-linear over the whole book (2px/sec), so seeking
-                            # to a tape position triggers that position's part request, and
-                            # position -> part number is monotonic: each probe halves the
-                            # interval. The order gate reads out the result: overshoot probes
-                            # are ignored, and the probe that lands inside the target part is
-                            # the expected one, so it's accepted and downloads.
-                            # Search between here (known to be in a part < target after the
-                            # step-back) and the overshoot chapter's start captured above.
-                            lo = tape_position_px(player_frame)
-                            hi = gap_hi_px
-                            if hi is None:
-                                try:
-                                    tape_w = player_frame.locator('.seekometer-tape').first.evaluate("el => el.getBoundingClientRect().width")
-                                    hi = float(tape_w)
-                                except Exception as e:
-                                    print(f"  [tape-seek] could not read tape width ({e})")
-                            gap_px = (hi - lo) if (lo is not None and hi is not None and hi > lo) else None
-                            seek_ok = gap_px is not None
-                            if not seek_ok:
-                                print(f"  [seek-search] no usable tape bounds (lo={lo}, hi={hi}); falling back to 15s skips.")
-                            elif gap_px < SMALL_GAP_PX:
-                                # Tape-search snaps ~30s and will skip a part shorter than that
-                                # (end-matter like Author/Notes/Closing is often only 1-2 min total).
-                                print(f"  Gap is only {gap_px / TAPE_PX_PER_SEC:.0f}s of audio; walking 15s instead of tape-searching.")
-                                seek_ok = False
-                            if seek_ok:
-                                while next_expected_part() < landed and seek_ok:
-                                    target = next_expected_part()
-                                    s_lo, s_hi = lo, hi
-                                    probes = 0
-                                    while probes < MAX_SEEK_PROBES and next_expected_part() == target:
-                                        if s_hi - s_lo < 30:  # interval down to ~15s of audio; boundary pinned
-                                            print(f"  [seek-search] interval collapsed to {s_hi - s_lo:.0f}px without capturing Part {target}.")
-                                            break
-                                        mid = (s_lo + s_hi) / 2.0
-                                        seq_before = _trigger_seq
-                                        landed_px = seek_tape_to_px(page, player_frame, mid)
-                                        if landed_px is None:
-                                            print("  [seek-search] tape drag failed; falling back to 15s skips.")
-                                            seek_ok = False
-                                            break
-                                        probes += 1
-                                        # Wait for a FRESH trigger from this seek before classifying
-                                        # the probe - a fixed short sleep can read a stale part number
-                                        # and misclassify. Seeks within the already-loaded part fire
-                                        # no new trigger, so on timeout the stale value IS correct.
-                                        probe_deadline = time.time() + SEEK_TRIGGER_TIMEOUT_SEC
-                                        while time.time() < probe_deadline and _trigger_seq == seq_before:
-                                            time.sleep(0.25)
-                                        fresh = _trigger_seq != seq_before
-                                        if fresh:
-                                            # Scrubbing fires triggers for parts merely passed over.
-                                            # Wait for the stream to go quiet (2s) so we read the
-                                            # trigger belonging to the tape's resting position.
-                                            last_seq = _trigger_seq
-                                            quiet_since = time.time()
-                                            settle_deadline = time.time() + 8
-                                            while time.time() < settle_deadline and (time.time() - quiet_since) < 2.0:
-                                                time.sleep(0.25)
-                                                if _trigger_seq != last_seq:
-                                                    last_seq = _trigger_seq
-                                                    quiet_since = time.time()
-                                        cur = _last_seen_part
-                                        # Classify against where the tape actually SETTLED, not the
-                                        # requested midpoint - drags aren't pixel-accurate and the
-                                        # tape can drift after release; narrowing by the wrong
-                                        # coordinate corrupts the interval.
-                                        settled_px = tape_position_px(player_frame)
-                                        if settled_px is None:
-                                            settled_px = landed_px
-                                        print(f"  [seek-search] probe {probes}/{MAX_SEEK_PROBES}: tape_px={settled_px:.0f} (~{settled_px / TAPE_PX_PER_SEC / 60:.1f} min) -> part {cur} ({'fresh trigger' if fresh else 'no new trigger'}, target {target})")
-                                        if cur < target:
-                                            s_lo = max(s_lo, settled_px)
-                                        elif cur > target:
-                                            s_hi = min(s_hi, settled_px)
-                                    if not seek_ok:
-                                        break
-                                    if next_expected_part() == target:
-                                        print(f"  Seek search could not trigger Part {target} in {probes} probes; falling back to 15s skips.")
-                                        break
-                                    print(f"  Seek search captured Part {target} in {probes} probes.")
-                                    lo = tape_position_px(player_frame) or lo  # continue from here for the next missing part
-    
-                            # Fallback when no slider was found, the gap is tiny, or the search
-                            # stalled: walk 15s through the gap. Rewind first if the playhead
-                            # is already past the missing part (advancing from 100% is a no-op).
-                            if next_expected_part() < landed:
-                                skip_budget = MAX_GAP_SKIP_CLICKS
-                                try:
-                                    nc = player_frame.locator('button[aria-label*="Next Chapter"]').first
-                                    label = ""
-                                    if nc.count() > 0 and nc.is_visible():
-                                        label = nc.get_attribute('aria-label') or ""
-                                    hours_m = re.search(r'(\d+)\s*hour', label)
-                                    minutes_m = re.search(r'(\d+)\s*minute', label)
-                                    total_min = (int(hours_m.group(1)) * 60 if hours_m else 0) + (int(minutes_m.group(1)) if minutes_m else 0)
-                                    if total_min:
-                                        skip_budget = max(skip_budget, (total_min * 60) // 15 + 20)
-                                        print(f"  Chapter ahead is ~{total_min} min of audio; skip budget set to {skip_budget}.")
-                                except Exception:
-                                    pass
-                                if gap_px:
-                                    skip_budget = max(skip_budget, int(gap_px / TAPE_PX_PER_SEC / 15) + 40)
-                                fill_gap_with_15s_skips(
-                                    page, player_frame, landed,
-                                    lo_px=lo, skip_budget=skip_budget, wait_sec=GAP_SKIP_WAIT_SEC,
-                                )
-    
-                            if next_expected_part() < landed:
-                                print(f"  Gap recovery gave up; Part {next_expected_part()} still missing (Step 4 will retry).")
-                            else:
-                                print(f"  Gap recovery done; parts up to {landed - 1} captured. Resuming chapter skips to reach Part {landed}.")
-    
-                            # An accepted trigger only marks the part; the browser's CDN audio
-                            # fetch is still in flight. Clicking Next Chapter now can abort that
-                            # fetch ("No Playwright response object"), losing the part until the
-                            # Step 4 retry. Let pending downloads settle before navigating away.
-                            pending = []
-                            wait_deadline = time.time() + 20
-                            while time.time() < wait_deadline:
-                                with active_downloads_lock:
-                                    pending = sorted(p for p in found_parts if p not in downloaded_parts)
-                                if not pending:
-                                    break
-                                time.sleep(1)
-                            if pending:
-                                print(f"  Warning: recovered part(s) {pending} still not downloaded after 20s; Step 4 will retry them.")
-    
-                    if len(downloaded_parts) == current_parts_count:
-                        no_new_parts_count += 1
-                        print(f"No new parts detected in this iteration ({no_new_parts_count}/{MAX_NO_NEW_PARTS_ITERATIONS}).")
-                        if no_new_parts_count >= MAX_NO_NEW_PARTS_ITERATIONS:
-                            print("Stopping forward pass: No new parts found for several iterations.")
-                            break
-                    else:
-                        no_new_parts_count = 0 # Reset counter if new parts were found
-    
-                print(f"Forward pass complete. Total unique parts found: {len(downloaded_parts)}")
-                print(f"Highest part number downloaded: {max_part_number_found}; highest part number seen in any trigger: {max_part_number_seen}")
-    
-                # --- Wait for all active downloads to complete before proceeding ---
-                print("Waiting for all active downloads to complete...")
-                while True:
-                    with active_downloads_lock:
-                        current_active = active_downloads_count
-                    if current_active == 0:
-                        print("All downloads appear to be complete.")
-                        break
-                    print(f"Still {current_active} downloads active. Waiting...")
-                    time.sleep(5) # Wait a bit before checking again
-    
-                # --- Step 4: Retrieve Missing Parts via Signed URL Extraction ---
-                print("Checking for any missing parts and attempting to retrieve them...")
-                # Range over the highest part SEEN, not just downloaded: parts skipped by
-                # chapter jumps were never accepted, so max_part_number_found alone would
-                # undercount and silently declare success with parts missing (e.g. a run
-                # that downloaded 1-8 but saw triggers for 11 is missing 9-11, not "done").
-                highest_known_part = max(max_part_number_found, max_part_number_seen)
-                missing_parts = []
-                for i in range(1, highest_known_part + 1):
-                    if i not in downloaded_parts:
-                        missing_parts.append(i)
-    
-                if not missing_parts:
-                    print("No missing parts detected. All parts downloaded successfully!")
-                else:
-                    print(f"Missing parts identified: {sorted(missing_parts)}")
-    
-                    # These parts' triggers were accepted during the forward pass, but the
-                    # audio download never completed. The order gate in handle_request keys
-                    # on found_parts, so unless we evict them it would reject every re-trigger
-                    # as out-of-order (expecting a part past the end of the book) and the
-                    # retries below could never succeed.
-                    with active_downloads_lock:
-                        for p in missing_parts:
-                            found_parts.discard(p)
-                        _latest_libby_part_number_trigger = None
-    
-                    player_frame_obj = None
-                    for frame in page.frames:
-                        if 'listen.libbyapp.com' in frame.url:
-                            player_frame_obj = frame
-                            break
-    
-                    # Try to extract all signed spine URLs from the player's JavaScript
-                    if player_frame_obj and len(_signed_spine_urls) < highest_known_part:
-                        print("Extracting signed spine URLs from player...")
-                        try:
-                            spine_data = player_frame_obj.evaluate(r"""
-                                () => {
-                                    try {
-                                        var results = {};
-                                        var scripts = document.querySelectorAll('script');
-                                        for (var s of scripts) {
-                                            var text = s.textContent || '';
-                                            var matches = text.matchAll(/Part(\d+)\.mp3\?cmpt=([A-Za-z0-9+\/=%]+--[a-f0-9]+)/g);
-                                            for (var m of matches) {
-                                                results[parseInt(m[1])] = m[2];
-                                            }
-                                        }
-                                        function searchObj(obj, depth) {
-                                            if (depth > 3 || !obj) return;
-                                            try {
-                                                if (typeof obj === 'string' && obj.includes('cmpt=') && obj.includes('Part')) {
-                                                    var m = obj.match(/Part(\d+)\.mp3\?cmpt=([A-Za-z0-9+\/=%]+--[a-f0-9]+)/);
-                                                    if (m) results[parseInt(m[1])] = m[2];
-                                                }
-                                                if (typeof obj === 'object') {
-                                                    for (var k in obj) {
-                                                        try { searchObj(obj[k], depth + 1); } catch(e) {}
-                                                    }
-                                                }
-                                            } catch(e) {}
-                                        }
-                                        try { searchObj(window.__NEXT_DATA__, 0); } catch(e) {}
-                                        try { searchObj(window.__STATE__, 0); } catch(e) {}
-                                        try { searchObj(window.roster, 0); } catch(e) {}
-                                        return {found: Object.keys(results).length, urls: results};
-                                    } catch(e) {
-                                        return {error: e.message, found: 0, urls: {}};
-                                    }
-                                }
-                            """)
-                            print(f"  Spine URL extraction: found {spine_data.get('found', 0)} signed URLs")
-                            if spine_data.get('urls'):
-                                for part_str, cmpt in spine_data['urls'].items():
-                                    part_num = int(part_str)
-                                    if part_num not in _signed_spine_urls and _libby_url_template:
-                                        full_url = f"{_libby_url_template}Part{part_num:02d}.mp3?cmpt={cmpt}"
-                                        _signed_spine_urls[part_num] = full_url
-                        except Exception as e:
-                            print(f"  Spine URL extraction failed: {e}")
-    
-                    for missing_part in sorted(missing_parts):
-                        if missing_part in downloaded_parts:
-                            continue
-                        print(f"Attempting to retrieve missing Part {missing_part} (spine {missing_part - 1})...")
-    
-                        # Method 1: Fetch the signed URL directly. Audio().load() is a no-op
-                        # when the player already buffered this part (typical at The End),
-                        # and the order gate would reject an out-of-order re-trigger.
-                        if missing_part in _signed_spine_urls and missing_part not in downloaded_parts:
-                            signed_url = _signed_spine_urls[missing_part]
-                            print(f"  Using signed URL for Part {missing_part}...")
-                            download_part_from_signed_url(page, missing_part, signed_url)
-    
-                        if missing_part in downloaded_parts:
-                            print(f"  Successfully retrieved Part {missing_part}!")
-                        else:
-                            print(f"  Failed to retrieve Part {missing_part}.")
-    
-                    # Method 2: 15s rewind/advance from the current playhead. Missing parts
-                    # at the end of the book sit just behind The End; chapter-scanning from
-                    # the start fails because Previous/Next Chapter are relabelled there.
-                    still_missing = [p for p in missing_parts if p not in downloaded_parts]
-                    if still_missing:
-                        print(f"\n15s walk for {len(still_missing)} remaining missing parts: {still_missing}")
-                        player_fl = page.frame_locator('iframe[src*="listen.libbyapp.com"]')
-                        landed = max(max_part_number_seen, max(still_missing)) + 1
-                        fill_gap_with_15s_skips(
-                            page, player_fl, landed,
-                            lo_px=None, skip_budget=MAX_GAP_SKIP_CLICKS, wait_sec=GAP_SKIP_WAIT_SEC,
-                        )
-                        final_missing = [p for p in missing_parts if p not in downloaded_parts]
-                        if final_missing:
-                            print(f"  Parts still missing after 15s walk: {final_missing}")
-                        else:
-                            print(f"  All parts successfully retrieved!")
-    
-                print("All download attempts complete.")
-    
-                downloaded_files = sorted(
-                    f for f in os.listdir(book_download_dir)
-                    if f.lower().endswith('.mp3')
-                )
                 title_display = title_metadata.get('title') or selected_title
-                author_display = title_metadata.get('author_name') or selected_author
-                print(f"\nDownloaded \"{title_display}\" by {author_display} ({len(downloaded_files)} parts) to: {book_download_dir}")
-
+                parts_downloaded = download_playing_audiobook(
+                    page, book_download_dir, title_metadata, selected_title, selected_author,
+                )
+                record_interactive_download(
+                    selected_title, selected_author, book_download_dir, parts_downloaded,
+                    media_ids=[m for m in menu_ids if m],
+                )
                 downloaded_this_session.append(title_display)
+                if menu_claim is not None:
+                    menu_claim.release()
+                    menu_claim = None
                 reset_download_state()
                 config['DOWNLOAD_DIRECTORY'] = base_download_dir
 
@@ -2488,20 +5525,1182 @@ def run():
         except Exception as e:
             print(f"An unexpected error occurred: {e}")
         finally:
+            if menu_claim is not None:
+                menu_claim.release()
             if browser:
                 print("Closing browser...")
                 browser.close()
             print("Script finished.")
 
-# --- How to Run ---
-if __name__ == "__main__":
-    with open(RUN_LOG_FILE, 'w') as _log:
-        _log_file = _log
-        sys.stdout = _Tee(sys.__stdout__, _log)
-        sys.stderr = _Tee(sys.__stderr__, _log)
+def _read_config_file_quiet():
+    """Return the raw config dict without prompting.
+
+    Missing file -> None. Unreadable JSON -> False.
+    """
+    if not os.path.exists(CONFIG_FILE):
+        return None
+    try:
+        with open(CONFIG_FILE, 'r') as handle:
+            data = json.load(handle)
+    except json.JSONDecodeError as exc:
+        print(f"Error reading {CONFIG_FILE}: {exc}")
+        return False
+    if not isinstance(data, dict):
+        print(f"Error reading {CONFIG_FILE}: expected a JSON object.")
+        return False
+    return data
+
+
+# --- Hands-on safety: per-book claims, display choice, logs, artifact folders ---
+# The sync loop and the two hands-on modes (interactive mode and CLI mode, --title) can
+# run at the same time. They never work on the same book at once: each takes a
+# claim file under ./locks for the book it is working on.
+CLAIMS_DIR = 'locks'
+CLAIM_MAX_AGE_S = 24 * 3600  # a claim older than this is ignored even if its pid is alive (pid reuse)
+CLAIM_BUSY_EXIT = 5
+CLAIM_LOG_PREFIX = '[claim]'
+
+
+def claim_log(message):
+    print(f"{CLAIM_LOG_PREFIX} {message}")
+
+
+class BookClaimBusy(Exception):
+    """Another live process holds a claim that overlaps this book."""
+
+    def __init__(self, holder):
+        self.holder = holder or {}
+        super().__init__(describe_claim_holder(self.holder))
+
+
+def describe_claim_holder(holder):
+    owner = {'sync': 'the sync loop', 'cli': 'CLI mode', 'interactive': 'interactive mode'}.get(
+        holder.get('owner'), holder.get('owner') or 'another process')
+    names = holder.get('names') or []
+    book = (names[0].get('title') if names else '') or holder.get('key') or 'this book'
+    started = holder.get('started') or 'unknown time'
+    return f"{owner} (pid {holder.get('pid')}, since {started}) is working on '{book}'"
+
+
+def _claim_book_key(title, author=''):
+    """Same key as libby_sync.book_sync_key (title words, then the author's last name)."""
+    title_key = re.sub(r'[^a-z0-9]+', ' ', normalize_text(title).lower()).strip()
+    return f"{title_key}|{author_last_name(author) if author else ''}"
+
+
+def _pid_alive(pid):
+    try:
+        os.kill(int(pid), 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except (OverflowError, ValueError, TypeError, OSError):
+        return False
+    return True
+
+
+@contextlib.contextmanager
+def _claims_lock(directory):
+    os.makedirs(directory, exist_ok=True)
+    handle = open(os.path.join(directory, '.lock'), 'w')
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        yield
+    finally:
         try:
-            run()
+            fcntl.flock(handle, fcntl.LOCK_UN)
+        finally:
+            handle.close()
+
+
+def _claim_is_stale(data, now=None):
+    if not _pid_alive(data.get('pid')):
+        return True
+    started = data.get('started_ts')
+    if isinstance(started, (int, float)):
+        return ((now if now is not None else time.time()) - started) > CLAIM_MAX_AGE_S
+    return False
+
+
+def live_claims(directory=None, now=None):
+    """[(path, data)] for every live claim. Stale or unreadable claim files are removed."""
+    directory = directory or CLAIMS_DIR
+    found = []
+    try:
+        names = sorted(os.listdir(directory))
+    except OSError:
+        return found
+    for name in names:
+        if not name.endswith('.claim'):
+            continue
+        path = os.path.join(directory, name)
+        try:
+            with open(path, 'r') as handle:
+                data = json.load(handle)
+            if not isinstance(data, dict):
+                raise ValueError('not an object')
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError):
+            data = None
+        if data is None or _claim_is_stale(data, now):
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+            continue
+        found.append((path, data))
+    return found
+
+
+def _authors_agree(left, right):
+    return bool(left) and bool(right) and (author_matches(left, right) or author_matches(right, left))
+
+
+def _claim_names(data):
+    names = [n for n in (data.get('names') or []) if isinstance(n, dict) and n.get('title')]
+    return names
+
+
+def claims_overlap(left, right):
+    """True when two claims could be about the same book.
+
+    Same book key, a shared OverDrive id, or a title that matches (equal, or
+    one contains the other) with an author that agrees. When either side has
+    no author, only an equal title counts. The loose match errs on the side of
+    leaving a book alone.
+    """
+    if set(left.get('keys') or []) & set(right.get('keys') or []):
+        return True
+    if {str(m) for m in left.get('media_ids') or [] if m} & {str(m) for m in right.get('media_ids') or [] if m}:
+        return True
+    for a in _claim_names(left):
+        for b in _claim_names(right):
+            if titles_equivalent(a['title'], b['title']) and (
+                    not (a.get('author') and b.get('author')) or _authors_agree(a['author'], b['author'])):
+                return True
+            if (title_matches(a['title'], b['title']) and _authors_agree(a.get('author'), b.get('author'))):
+                return True
+    return False
+
+
+def _build_claim(owner, title, author='', media_ids=(), names=()):
+    all_names = [{'title': title, 'author': author or ''}]
+    all_names += [{'title': n.get('title') or '', 'author': n.get('author') or ''} for n in names if n.get('title')]
+    keys = []
+    for n in all_names:
+        key = _claim_book_key(n['title'], n['author'])
+        if key not in keys:
+            keys.append(key)
+    now = time.time()
+    return {
+        'owner': owner,
+        'pid': os.getpid(),
+        'started': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(now)),
+        'started_ts': now,
+        'key': keys[0],
+        'keys': keys,
+        'names': all_names,
+        'media_ids': [str(m) for m in media_ids if m],
+    }
+
+
+class BookClaim:
+    """A per-book claim file. release() removes it; also a context manager."""
+
+    def __init__(self, path, data, directory):
+        self.path = path
+        self.data = data
+        self.directory = directory
+        self.released = False
+        atexit.register(self.release)
+
+    def check_others(self, title='', author='', media_ids=(), names=()):
+        """Raise BookClaimBusy when another live claim overlaps these names or ids."""
+        probe = _build_claim('probe', title or (names[0]['title'] if names else ''), author, media_ids, names)
+        with _claims_lock(self.directory):
+            for path, other in live_claims(self.directory):
+                if path != self.path and claims_overlap(probe, other):
+                    raise BookClaimBusy(other)
+
+    def update(self, names=(), media_ids=()):
+        """Add shelf titles and OverDrive ids to this claim so the other modes see them."""
+        fresh = _build_claim(self.data['owner'], self.data['names'][0]['title'],
+                             self.data['names'][0].get('author', ''),
+                             list(self.data.get('media_ids') or []) + list(media_ids), names)
+        merged_names = list(self.data['names'])
+        for n in fresh['names'][1:]:
+            if n not in merged_names:
+                merged_names.append(n)
+        self.data.update({'names': merged_names, 'keys': sorted(set(self.data.get('keys') or []) | set(fresh['keys'])),
+                          'media_ids': fresh['media_ids']})
+        with _claims_lock(self.directory):
+            if not self.released:
+                _write_claim(self.path, self.data)
+
+    def release(self):
+        if self.released:
+            return
+        self.released = True
+        try:
+            os.remove(self.path)
+        except OSError:
+            pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.release()
+
+
+def _write_claim(path, data):
+    temporary = f'{path}.{os.getpid()}.tmp'
+    with open(temporary, 'w') as handle:
+        json.dump(data, handle)
+    os.replace(temporary, path)
+
+
+def acquire_book_claim(owner, title, author='', media_ids=(), names=()):
+    """Take the claim for one book, or raise BookClaimBusy.
+
+    owner is 'sync', 'cli', or 'interactive'. The overlap check and the
+    file write happen under one lock, so two processes cannot both win.
+    """
+    directory = CLAIMS_DIR
+    claim = _build_claim(owner, title, author, media_ids, names)
+    with _claims_lock(directory):
+        for _path, other in live_claims(directory):
+            if claims_overlap(claim, other):
+                raise BookClaimBusy(other)
+        slug = re.sub(r'[^a-z0-9]+', '-', claim['key']).strip('-')[:60] or 'book'
+        path = os.path.join(directory, f"{owner}-{os.getpid()}-{slug}.claim")
+        _write_claim(path, claim)
+    return BookClaim(path, claim, directory)
+
+
+def claim_book_for_hands_on(owner, title, author='', media_ids=(), names=()):
+    """(claim, None) or (None, message). The message tells the user why the book is busy."""
+    try:
+        return acquire_book_claim(owner, title, author, media_ids, names), None
+    except BookClaimBusy as busy:
+        return None, (
+            f"Not touching '{title}': {busy}. Wait until it finishes, then run this again. "
+            "Nothing was downloaded, returned, or changed."
+        )
+
+
+# --- Which screen a hands-on mode uses ---
+LOOP_DISPLAY = ':66'  # the sync loop's private Xvfb (run_live.sh). Hands-on modes never use it.
+PRIVATE_DISPLAY_RANGE = range(67, 100)
+
+
+def _display_number(display):
+    """The local X display number in ':6' / ':6.0', or None for anything else."""
+    match = re.fullmatch(r':(\d+)(?:\.\d+)?', str(display or '').strip())
+    return int(match.group(1)) if match else None
+
+
+def _same_display(left, right):
+    a, b = _display_number(left), _display_number(right)
+    return a is not None and a == b
+
+
+def is_loop_display(display, environ=None):
+    environ = os.environ if environ is None else environ
+    return _same_display(display, LOOP_DISPLAY) or _same_display(display, environ.get('LIBBY_LOOP_DISPLAY'))
+
+
+def _socket_reachable(path, timeout=1.0):
+    import socket
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.settimeout(timeout)
+    try:
+        sock.connect(path)
+        return True
+    except OSError:
+        return False
+    finally:
+        sock.close()
+
+
+def x_display_reachable(display):
+    """True when a local X server answers on this display's socket."""
+    number = _display_number(display)
+    return number is not None and _socket_reachable(f'/tmp/.X11-unix/X{number}')
+
+
+def wayland_reachable(environ=None):
+    environ = os.environ if environ is None else environ
+    name = environ.get('WAYLAND_DISPLAY') or ''
+    if not name:
+        return False
+    path = name if os.path.isabs(name) else os.path.join(environ.get('XDG_RUNTIME_DIR') or '', name)
+    return bool(environ.get('XDG_RUNTIME_DIR') or os.path.isabs(name)) and _socket_reachable(path)
+
+
+def free_private_display(exists=os.path.exists):
+    """The first free X display number from :67 up (never :66)."""
+    for number in PRIVATE_DISPLAY_RANGE:
+        if not exists(f'/tmp/.X11-unix/X{number}') and not exists(f'/tmp/.X{number}-lock'):
+            return f':{number}'
+    raise RuntimeError('No free private X display between :67 and :99.')
+
+
+class DisplayPlan:
+    """Which screen a hands-on mode uses. visible is False for private and headless."""
+
+    def __init__(self, kind, display='', reason='', wayland=False):
+        self.kind = kind  # 'real', 'private', or 'headless'
+        self.display = display
+        self.reason = reason
+        self.wayland = wayland
+
+    @property
+    def headless(self):
+        return self.kind == 'headless'
+
+    @property
+    def visible(self):
+        return self.kind == 'real'
+
+    @property
+    def launch_args(self):
+        return ['--ozone-platform-hint=auto'] if self.wayland else []
+
+    def describe(self):
+        if self.kind == 'headless':
+            return f"Browser: headless ({self.reason})."
+        if self.kind == 'private':
+            return f"Browser screen: private Xvfb {self.display} ({self.reason}). You will not see the window."
+        if self.wayland:
+            return f"Browser screen: your Wayland desktop ({self.reason})."
+        return f"Browser screen: {self.display} ({self.reason})."
+
+
+def choose_display(display=None, private=False, headless=False, environ=None,
+                   x_reachable=None, wl_reachable=None, free=None):
+    """Pick the screen for --title or interactive mode.
+
+    Flags force a choice (only one at a time): --display X uses that screen,
+    --private-display starts a private Xvfb, --headless uses no screen.
+    Otherwise a real screen is used when DISPLAY (or WAYLAND_DISPLAY) is set
+    and reachable, and a private Xvfb when there is none. The loop's display
+    is never used. Raises ValueError for a bad combination or display.
+    """
+    environ = os.environ if environ is None else environ
+    x_reachable = x_reachable or x_display_reachable
+    wl_reachable = wl_reachable or (lambda: wayland_reachable(environ))
+    free = free or free_private_display
+    if sum(bool(flag) for flag in (display, private, headless)) > 1:
+        raise ValueError('Use only one of --display, --private-display, and --headless.')
+    if headless:
+        return DisplayPlan('headless', reason='--headless')
+    if display:
+        if _display_number(display) is None:
+            raise ValueError(f'{display!r} is not an X display like :0 or :6.')
+        if is_loop_display(display, environ):
+            raise ValueError(f"{display} is the sync loop's display. Pick another, or use --private-display.")
+        if not x_reachable(display):
+            raise ValueError(f'X display {display} is not reachable.')
+        return DisplayPlan('real', display, reason='--display')
+    if private:
+        return DisplayPlan('private', free(), reason='--private-display')
+    shown = environ.get('DISPLAY') or ''
+    if shown:
+        if is_loop_display(shown, environ):
+            loop_note = f"DISPLAY={shown} is the sync loop's screen"
+        elif x_reachable(shown):
+            return DisplayPlan('real', shown, reason=f'DISPLAY={shown}')
+        else:
+            loop_note = f'DISPLAY={shown} is not reachable'
+    else:
+        loop_note = 'no DISPLAY'
+    if wl_reachable():
+        return DisplayPlan('real', environ.get('WAYLAND_DISPLAY') or '', reason='WAYLAND_DISPLAY', wayland=True)
+    return DisplayPlan('private', free(), reason=f'{loop_note}, so a private screen is used')
+
+
+class DisplayHandle:
+    def __init__(self, plan, process=None, previous=None):
+        self.plan = plan
+        self.process = process
+        self._previous = previous
+
+    def close(self):
+        if self.process is not None:
+            try:
+                self.process.terminate()
+                self.process.wait(timeout=5)
+            except Exception:
+                pass
+            self.process = None
+        if self._previous is not None:
+            if self._previous[1] is None:
+                os.environ.pop('DISPLAY', None)
+            else:
+                os.environ['DISPLAY'] = self._previous[1]
+            self._previous = None
+
+
+def start_private_display(display):
+    """Start a new Xvfb on display. Refuses the loop's display and any display already in use."""
+    import subprocess
+    number = _display_number(display)
+    if number is None:
+        raise ValueError(f'{display!r} is not an X display like :67')
+    if is_loop_display(display):
+        raise ValueError(f"{display} is the sync loop's display.")
+    if os.path.exists(f'/tmp/.X11-unix/X{number}') or os.path.exists(f'/tmp/.X{number}-lock'):
+        raise ValueError(f'X display {display} is already in use.')
+    proc = subprocess.Popen(
+        ['Xvfb', f':{number}', '-screen', '0', '1920x1200x24', '-nolisten', 'tcp'],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    for _ in range(40):
+        if os.path.exists(f'/tmp/.X11-unix/X{number}'):
+            return proc
+        if proc.poll() is not None:
+            break
+        time.sleep(0.25)
+    try:
+        proc.terminate()
+    except Exception:
+        pass
+    raise RuntimeError(f'Xvfb did not start on {display}.')
+
+
+def apply_display_plan(plan):
+    """Make the plan true for this process (set DISPLAY, start Xvfb). Returns a DisplayHandle."""
+    previous = ('DISPLAY', os.environ.get('DISPLAY'))
+    process = None
+    if plan.kind == 'private':
+        process = start_private_display(plan.display)
+        os.environ['DISPLAY'] = plan.display
+    elif plan.kind == 'real' and not plan.wayland:
+        os.environ['DISPLAY'] = plan.display
+    return DisplayHandle(plan, process, previous)
+
+
+_SCREEN_VISIBLE = True
+
+
+def set_screen_visible(visible):
+    global _SCREEN_VISIBLE
+    _SCREEN_VISIBLE = bool(visible)
+
+
+# --- Diagnostic folders and logs for the hands-on modes ---
+INTERACTIVE_LOG_FILE = 'libby_interactive.log'
+
+
+@contextlib.contextmanager
+def artifact_subdir(name):
+    """Send debug screenshots and snapshots to debug/<name> and snapshots/<name> for a while.
+
+    The sync loop keeps writing to ./debug and ./snapshots.
+    """
+    global DEBUG_SCREENSHOT_DIR, SNAPSHOT_DIR
+    previous = (DEBUG_SCREENSHOT_DIR, SNAPSHOT_DIR)
+    DEBUG_SCREENSHOT_DIR = os.path.join(previous[0], name)
+    SNAPSHOT_DIR = os.path.join(previous[1], name)
+    try:
+        yield
+    finally:
+        DEBUG_SCREENSHOT_DIR, SNAPSHOT_DIR = previous
+
+
+def log_target_for_argv(argv):
+    """(path, mode) of the log a command line writes, or None for no log.
+
+    --sync keeps libby_run.log (rewritten each run). The edition commands only
+    edit the state file. --title and interactive mode each append to
+    their own log, so neither truncates libby_run.log.
+    """
+    flags = {a.split('=')[0] for a in argv}
+    if flags & {'--set-edition', '--clear-edition', '--forget-book'}:
+        return None
+    if '--title' in flags:
+        return CLI_LOG_FILE, 'a'
+    if '--sync' in flags:
+        return RUN_LOG_FILE, 'w'
+    return INTERACTIVE_LOG_FILE, 'a'
+
+
+def run_with_log(log_path, mode, entry):
+    """Run entry() with stdout and stderr copied to log_path, card and PIN masked."""
+    global _log_file
+    with open(log_path, mode) as log:
+        _log_file = masked_stream(log)
+        sys.stdout = masked_stream(_Tee(sys.__stdout__, log))
+        sys.stderr = masked_stream(_Tee(sys.__stderr__, log))
+        code = 1
+        try:
+            code = entry()
         finally:
             sys.stdout = sys.__stdout__
             sys.stderr = sys.__stderr__
             _log_file = None
+    return code
+
+
+def cmd_interactive(args):
+    """The original interactive mode, on the screen choose_display picks."""
+    try:
+        plan = choose_display(args.display, args.private_display, args.headless)
+        handle = apply_display_plan(plan)
+    except (ValueError, RuntimeError) as exc:
+        print(exc)
+        return 2
+    print(plan.describe())
+    if not plan.visible:
+        print("Warning: option M (leave the browser open so you can borrow by hand) will not be visible "
+              "on this screen. Use --display :N on a desktop, or run where a screen exists.")
+    set_screen_visible(plan.visible)
+    try:
+        with artifact_subdir('interactive'):
+            run(audiobooks_root=args.audiobooks_root, headless=plan.headless,
+                extra_launch_args=plan.launch_args)
+    finally:
+        set_screen_visible(True)
+        handle.close()
+    return 0
+
+
+# --- CLI mode: the user borrowed the book in Libby and picks the edition ---
+CLI_LOG_FILE = 'libby_cli.log'
+
+
+def parse_edition_details(item):
+    """Narrators, publisher, and availability from one thunder media object."""
+    if not isinstance(item, dict):
+        return {}
+    narrators = []
+    for person in item.get('creators') or []:
+        if not isinstance(person, dict):
+            continue
+        if (person.get('role') or '').lower() in ('narrator', 'nar', 'reader', 'performer'):
+            name = normalize_text(person.get('name') or '')
+            if name and name not in narrators:
+                narrators.append(name)
+    publisher = item.get('publisher')
+    if isinstance(publisher, dict):
+        publisher = publisher.get('name') or ''
+    imprint = item.get('imprint')
+    if isinstance(imprint, dict):
+        imprint = imprint.get('name') or ''
+    details = {
+        'narrators': narrators,
+        'publisher': normalize_text(publisher or imprint or ''),
+        'edition': normalize_text(item.get('edition') or ''),
+        'title': normalize_text(item.get('title') or ''),
+        'author': normalize_text(item.get('firstCreatorName') or ''),
+    }
+    if 'isAvailable' in item:
+        details['available'] = bool(item.get('isAvailable'))
+    return details
+
+
+def fetch_edition_details(library_key, media_id, get=None):
+    """Thunder media details for one OverDrive id. {} when it cannot be read."""
+    key = (library_key or '').strip()
+    media_id = str(media_id or '').strip()
+    if not key or not media_id:
+        return {}
+    url = (
+        'https://thunder.api.overdrive.com/v2/libraries/'
+        + urllib.parse.quote(key, safe='') + '/media/' + urllib.parse.quote(media_id, safe='')
+    )
+    try:
+        status, payload = (get or _thunder_get)(url)
+    except Exception:
+        return {}
+    if status != 200 or not isinstance(payload, dict):
+        return {}
+    return parse_edition_details(payload)
+
+
+def format_edition_line(number, entry):
+    """'1. Title — Author — audiobook — narrated by X — Publisher — OverDrive 123'."""
+    parts = [entry.get('title') or '(untitled)', entry.get('author') or '(unknown author)',
+             entry.get('format') or 'unknown format']
+    narrators = entry.get('narrators') or []
+    if narrators:
+        parts.append('narrated by ' + ', '.join(narrators))
+    if entry.get('publisher'):
+        parts.append(entry['publisher'])
+    if entry.get('edition'):
+        parts.append(entry['edition'])
+    parts.append(f"OverDrive {entry.get('title_id') or '?'}")
+    return f"{number}. " + ' — '.join(parts)
+
+
+def list_audiobook_editions(page, title, author=''):
+    """Search Libby and return (editions, query): matching audiobook rows with details."""
+    queries = []
+    full = normalize_text(f"{title} {author}")
+    if full:
+        queries.append(full)
+    title_only = normalize_text(title)
+    if title_only and title_only not in queries:
+        queries.append(title_only)
+    for query in queries:
+        readiness, filtered = _run_one_search(page, query)
+        if readiness != 'results':
+            print(f"  Search for '{query}': {readiness}.")
+            continue
+        entries = collect_libby_search_entries(page, audiobook_filter_applied=filtered)
+        editions = matching_audiobook_editions(entries, title, author)
+        if not editions:
+            continue
+        key = current_library_key()
+        enriched = []
+        for entry in editions:
+            row = {k: v for k, v in entry.items() if not k.startswith('_')}
+            details = fetch_edition_details(key, row.get('title_id'))
+            for field in ('narrators', 'publisher', 'edition', 'available'):
+                if field in details and details[field] not in ('', [], None):
+                    row[field] = details[field]
+            enriched.append(row)
+        return enriched, query
+    return [], None
+
+
+def choose_edition(editions, pick=None, media_id=None, input_fn=input):
+    """The chosen edition row. Raises ValueError with a message for the user."""
+    if not editions:
+        raise ValueError('No matching audiobook editions to choose from.')
+    if media_id:
+        for row in editions:
+            if str(row.get('title_id') or '') == str(media_id).strip():
+                return row
+        raise ValueError(f'OverDrive {media_id} is not one of the listed editions.')
+    if pick is None:
+        if len(editions) == 1:
+            return editions[0]
+        try:
+            answer = input_fn(f"Edition number to download (1-{len(editions)}): ")
+        except EOFError:
+            raise ValueError('No edition chosen (no interactive input). Pass --pick N or --media-id ID.')
+        pick = answer
+    try:
+        number = int(str(pick).strip())
+    except (TypeError, ValueError):
+        raise ValueError(f'{pick!r} is not an edition number.')
+    if not 1 <= number <= len(editions):
+        raise ValueError(f'Edition {number} is out of range (1-{len(editions)}).')
+    return editions[number - 1]
+
+
+def find_loan_for_edition(loans, media_id, title, author=''):
+    """The loans-shelf row for this edition, or None.
+
+    Matches by OverDrive id when the shelf tiles carry ids. Only when no loan
+    tile shows an id does it fall back to a single title/author match.
+    """
+    media_id = str(media_id or '')
+    if media_id:
+        for row in loans:
+            if str(row.get('title_id') or '') == media_id:
+                return row
+        if any(row.get('title_id') for row in loans):
+            return None
+    hits = matching_entries(loans, title, author)
+    return hits[0] if len(hits) == 1 else None
+
+
+def cli_config_problems(cfg):
+    problems = []
+    for field in ('LIBRARY_CARD_NUMBER', 'LIBBY_PASSWORD', 'LIBRARY', 'DOWNLOAD_DIRECTORY'):
+        if not (cfg or {}).get(field):
+            problems.append(f'{field} is missing from {CONFIG_FILE}.')
+    for field in ('LIBRARY_SEARCH_RESULT_INDEX', 'LIBRARY_CARD_USAGE_OPTION_INDEX'):
+        if field not in (cfg or {}):
+            problems.append(f'{field} is missing. Run python libby_download.py once interactively first.')
+    return problems
+
+
+class _SecretMaskStream:
+    """Stream wrapper that hides the card number and the PIN in everything written."""
+
+    def __init__(self, stream, card='', pin=''):
+        self._stream = stream
+        self._card = str(card or '')
+        self._pin = str(pin or '')
+
+    def _mask(self, text):
+        if self._card and len(self._card) >= 4:
+            text = text.replace(self._card, mask_card_number(self._card))
+        if self._pin:
+            text = re.sub(r'(?<![0-9A-Za-z])' + re.escape(self._pin) + r'(?![0-9A-Za-z])', '****', text)
+        return text
+
+    def write(self, data):
+        return self._stream.write(self._mask(data))
+
+    def flush(self):
+        self._stream.flush()
+
+    def __getattr__(self, name):
+        return getattr(self._stream, name)
+
+
+def masked_stream(stream):
+    """Wrap stream so the saved card number and PIN never reach it."""
+    saved = _read_config_file_quiet() or {}
+    return _SecretMaskStream(stream, saved.get('LIBRARY_CARD_NUMBER'), saved.get('LIBBY_PASSWORD'))
+
+
+def run_cli(title, author='', pick=None, media_id=None, list_only=False, audiobooks_root=None,
+               headless=False, display=None, private_display=False, state_path=None, input_fn=input,
+               browser_factory=None):
+    """CLI mode. Returns an exit code.
+
+    0 done (or listed), 1 download/verify/return problem (loan left as is),
+    2 bad input or config, 3 the chosen edition is not on the loans shelf,
+    4 the browser or sign-in failed, 5 the sync loop (or another hands-on
+    mode) is working on this book. Never borrows or places a hold.
+
+    The screen follows choose_display: a real desktop when there is one,
+    else a private Xvfb. Debug screenshots go to debug/cli and
+    snapshots/cli. browser_factory (tests) returns (page, close_fn).
+    """
+    global config
+    config = load_config(interactive=False, cli_audiobooks_root=audiobooks_root)
+    problems = cli_config_problems(config)
+    if problems:
+        print("CLI mode needs a saved config. Nothing was done.")
+        for problem in problems:
+            print(f"  - {problem}")
+        return 2
+    print(f"CLI mode for '{title}'" + (f" by {author}" if author else '')
+          + (" (list only)." if list_only else '.'))
+
+    handle = None
+    close_fn = lambda: None
+    plan = None
+    if browser_factory is None:
+        try:
+            plan = choose_display(display, private_display, headless)
+            handle = apply_display_plan(plan)
+        except (ValueError, RuntimeError) as exc:
+            print(exc)
+            return 4 if isinstance(exc, RuntimeError) else 2
+        print(plan.describe())
+
+        def browser_factory():
+            manager = Stealth().use_sync(sync_playwright())
+            p = manager.__enter__()
+            browser = p.chromium.launch(
+                headless=plan.headless,
+                args=["--no-sandbox", "--disable-setuid-sandbox"] + plan.launch_args,
+                channel="chrome",
+            )
+            new_page = browser.new_page()  # a fresh context: no profile shared with the sync loop
+            new_page.set_default_timeout(PLAYWRIGHT_TIMEOUT_MS)
+            new_page.set_default_navigation_timeout(PLAYWRIGHT_TIMEOUT_MS)
+            new_page.on("request", handle_request)
+            new_page.on("response", capture_spine_urls_from_response)
+
+            def _close():
+                try:
+                    browser.close()
+                finally:
+                    manager.__exit__(None, None, None)
+
+            if not sign_in_to_libby(new_page, sync=True):
+                _close()
+                raise LibbySignInError('Libby sign-in did not reach the shelf')
+            return new_page, _close
+
+    claim = None
+    try:
+        with artifact_subdir('cli'):
+            try:
+                page, close_fn = browser_factory()
+            except Exception as exc:
+                print(f"Could not start a signed-in Libby session: {mask_secrets_in_text(str(exc))}")
+                return 4
+
+            editions, query = list_audiobook_editions(page, title, author)
+            if not editions:
+                print(f"No audiobook edition of '{title}' matched in this library's search.")
+                return 0 if list_only else 1
+            print(f"\nAudiobook editions matching '{title}' (search: {query}):")
+            for number, row in enumerate(editions, 1):
+                print('  ' + format_edition_line(number, row))
+            if list_only:
+                print("\n--list-only: nothing borrowed, downloaded, returned, or recorded.")
+                return 0
+
+            try:
+                chosen = choose_edition(editions, pick=pick, media_id=media_id, input_fn=input_fn)
+            except ValueError as exc:
+                print(exc)
+                return 2
+            chosen_id = str(chosen.get('title_id') or '')
+            print(f"Chosen edition: {format_edition_line(editions.index(chosen) + 1, chosen)}")
+            warn_if_known('CLI mode', title, author, page=page, check_history=True,
+                          media_ids=[chosen_id] if chosen_id else [], state_path=state_path)
+
+            if not navigate_to_shelf(page):
+                print("Could not open the Libby shelf. Nothing was downloaded.")
+                return 4
+            loan = find_loan_for_edition(_loan_entries(page), chosen_id, title, author)
+            if loan is None:
+                print(
+                    f"OverDrive {chosen_id} ('{chosen.get('title') or title}') is not on your loans shelf. "
+                    "Borrow that edition in Libby first, then run this again. Nothing was borrowed."
+                )
+                return 3
+
+            claim, busy = claim_book_for_hands_on(
+                'cli', title, author, media_ids=[chosen_id],
+                names=[{'title': loan.get('title') or title, 'author': loan.get('author') or author}],
+            )
+            if claim is None:
+                print(busy)
+                return CLAIM_BUSY_EXIT
+            claim_log(f"CLI mode claimed '{title}' (OverDrive {chosen_id}).")
+
+            from libby_sync import download_loan_for_sync, record_cli_download
+            download = download_loan_for_sync(
+                page, loan.get('title') or title, loan.get('author') or author, media_id=chosen_id or None,
+            )
+            if not download.get('ok'):
+                print(
+                    f"Parts not verified ({download.get('detail')}). The loan stays checked out; "
+                    "run CLI mode again to fill the gaps."
+                )
+                return 1
+            returned = return_audiobook_loan(
+                page, download.get('title') or title, download.get('author') or author,
+                media_id=chosen_id or None,
+            )
+            key = record_cli_download(
+                title, author, download, chosen_id, returned, state_path=state_path,
+            )
+            edition_log(f"CLI choice: '{title}' -> OverDrive {chosen_id}; recorded under {key!r}.")
+            print(
+                f"Verified {download.get('parts') or 0} part(s) in {download.get('path')}"
+                + (" and returned the loan." if returned else ". The return did not complete; return it in Libby.")
+            )
+            return 0 if returned else 1
+    finally:
+        if claim is not None:
+            claim.release()
+        try:
+            close_fn()
+        except Exception:
+            pass
+        if handle is not None:
+            handle.close()
+
+
+def cmd_cli(args):
+    if args.pick is not None and args.media_id:
+        print('Pass either --pick or --media-id, not both.')
+        return 2
+    return run_cli(
+        args.title, author=args.author, pick=args.pick, media_id=args.media_id,
+        list_only=args.list_only, audiobooks_root=args.audiobooks_root,
+        headless=args.headless, display=args.display, private_display=args.private_display,
+    )
+
+
+def cmd_list_goodreads():
+    """Print the configured public Goodreads shelf and return an exit code.
+
+    Does not launch a browser and does not read the library card or PIN.
+    """
+    from goodreads_shelf import cmd_list_goodreads as _list_shelf
+
+    config = _read_config_file_quiet()
+    if config is False:
+        return 2
+    if config is None:
+        print(
+            f"{CONFIG_FILE} not found. Add GOODREADS_USER_ID (the numeric id from "
+            "your public profile URL). No Goodreads password is stored."
+        )
+        return 2
+    text, code = _list_shelf(config)
+    print(text)
+    return code
+
+
+def warn_if_known(mode, title, author='', page=None, check_history=False, media_ids=(), state_path=None):
+    """Warn when a human-driven mode is about to download a book that is already recorded.
+
+    Looks at the state file's completed bucket, the ledger and the book folders;
+    with a page (CLI mode) it also reads Libby's Timeline. It only warns: CLI and
+    interactive mode are driven by a person and go ahead. Automatic mode would
+    skip this book. Returns True when anything was found.
+    """
+    found = []
+    try:
+        import libby_sync
+        state = libby_sync.load_sync_state(state_path or libby_sync.SYNC_STATE_FILE)
+        record = libby_sync._finished_in_state(state, title, author)
+        if record:
+            rec = record.get('record') or {}
+            found.append(f"the state file has it as completed ({rec.get('source') or 'automatic'}"
+                         + (f", {rec['path']}" if rec.get('path') else '') + ")")
+        cfg = config if isinstance(config, dict) else {}
+        root = cfg.get('DOWNLOAD_DIRECTORY') or resolve_audiobooks_root(cfg)[0]
+        ledger = led.load_ledger(led.resolve_ledger_path(root, cfg))
+        hit = led.find_entry(ledger, title, author, media_ids=media_ids)
+        if hit:
+            entry = hit[1]
+            found.append(f"the ledger has it ({entry.get('source') or 'ledger'}"
+                         + (f", {entry['path']}" if entry.get('path') else '') + ")")
+        folder = led.find_folder(led.scan_book_folders(led.existing_book_roots(root, cfg)), title, author)
+        if folder:
+            found.append(f"a book folder already exists at {folder['path']}")
+        if check_history and page is not None and led.history_check_enabled(cfg):
+            entries = libby_sync.fetch_libby_history(page)
+            event = led.find_history(entries, title, author) if entries else None
+            if event:
+                found.append(f"Libby's Timeline shows it was borrowed on {event.get('date') or 'an earlier date'}")
+    except Exception as exc:
+        print(f"[ledger] could not check whether '{title}' was downloaded before: {mask_secrets_in_text(str(exc))}")
+        return False
+    for line in found:
+        print(f"[ledger] Warning: '{title}': {line}.")
+    if found:
+        print(f"[ledger] Continuing because {mode} is driven by you; automatic mode would skip this book. "
+              "If it should be fetched again automatically later, run --forget-book afterwards.")
+    return bool(found)
+
+
+def record_interactive_download(title, author, book_dir, parts, media_ids=()):
+    """Ledger entry for a book downloaded from the interactive menu (no state record, the loan stays open)."""
+    try:
+        from libby_sync import verify_book_parts
+        ok, _detail = verify_book_parts(book_dir)
+        reached_end = bool((last_download_status or {}).get('reached_end'))
+        if not (ok and reached_end):
+            print("[ledger] not recording this download: its parts did not verify to the last chapter.")
+            return None
+        cfg = config if isinstance(config, dict) else {}
+        root = cfg.get('DOWNLOAD_DIRECTORY') or resolve_audiobooks_root(cfg)[0]
+        key = led.record_book(led.resolve_ledger_path(root, cfg), title, author, led.SOURCE_INTERACTIVE,
+                              media_ids=media_ids, book_path=book_dir, parts=parts or 0)
+        print(f"[ledger] recorded '{title}' in the ledger.")
+        return key
+    except Exception as exc:
+        print(f"[ledger] could not record '{title}': {mask_secrets_in_text(str(exc))}")
+        return None
+
+
+def cmd_forget(args):
+    """--forget-book: let automatic mode fetch a book again (clears the ledger, state record and history skip)."""
+    from libby_sync import book_sync_key, forget_book_everywhere
+    cfg = _read_config_file_quiet() or {}
+    root = resolve_audiobooks_root(cfg, cli_override=args.audiobooks_root)[0]
+    ledger_path = led.resolve_ledger_path(root, cfg)
+    key, cleared = forget_book_everywhere(args.forget_book, args.author, ledger_path=ledger_path)
+    print(f"Forgot {args.forget_book!r} ({key}). Cleared: {', '.join(cleared) or 'nothing was recorded'}.")
+    print("Automatic mode may borrow and download it again, even though a copy, a folder or a Libby Timeline "
+          "entry exists. Nothing was deleted from disk or from Libby.")
+    return 0
+
+
+def cmd_edition(args):
+    """--set-edition / --clear-edition: edit the editions section of the sync state."""
+    from libby_sync import SYNC_STATE_FILE, book_sync_key, clear_book_edition, set_book_edition
+    if args.set_edition is not None and args.clear_edition is not None:
+        print('Pass either --set-edition or --clear-edition, not both.')
+        return 2
+    try:
+        if args.set_edition is not None:
+            if not args.media_id:
+                print('--set-edition needs --media-id.')
+                return 2
+            key = set_book_edition(
+                args.set_edition, args.author, args.media_id, note=args.edition_note,
+            )
+            print(f"Recorded edition {args.media_id} for '{args.set_edition}' under "
+                  f"{key!r} in {SYNC_STATE_FILE}.")
+            return 0
+        key = book_sync_key(args.clear_edition, args.author)
+        if clear_book_edition(args.clear_edition, args.author):
+            print(f"Cleared the recorded edition for {key!r}.")
+        else:
+            print(f"No recorded edition for {key!r}. Nothing changed.")
+        return 0
+    except ValueError as exc:
+        print(exc)
+        return 2
+
+
+def main(argv=None):
+    """CLI entry. No flags keeps the interactive Libby download flow."""
+    parser = argparse.ArgumentParser(description='Download Libby audiobooks.', allow_abbrev=False)
+    parser.add_argument(
+        '--list-goodreads',
+        action='store_true',
+        help=(
+            'Print title and author from the public Goodreads shelf in '
+            'libby_config.json (GOODREADS_USER_ID / GOODREADS_SHELF / '
+            'GOODREADS_METHOD) and exit. Does not sign in to Libby.'
+        ),
+    )
+    parser.add_argument(
+        '--sync',
+        action='store_true',
+        help=(
+            'Poll the configured Goodreads shelf, place Libby audiobook holds, '
+            'download titles that are available or already borrowed, verify the '
+            'part files, and return the loans. Borrows and holds with no prompt. '
+            'Does not ask before borrowing. Safe to rerun.'
+        ),
+    )
+    parser.add_argument(
+        '--recheck-days',
+        type=int,
+        default=None,
+        help=(
+            'Days to wait before searching again for a Want to Read title the '
+            'library does not carry. Default 30. LIBBY_RECHECK_DAYS is used '
+            'when this flag is omitted. Titles already held or borrowed are '
+            'not delayed.'
+        ),
+    )
+    parser.add_argument(
+        '--limit',
+        type=int,
+        default=None,
+        help='With --sync, process only the first N Want to Read titles (for a test pass).',
+    )
+    parser.add_argument(
+        '--audiobooks-root',
+        default=None,
+        help=(
+            'Folder for Libation-style audiobook downloads. Overrides '
+            'LIBBY_AUDIOBOOKS_ROOT, LIBBY_DOWNLOAD_DIRECTORY, AUDIOBOOKS_ROOT, '
+            'and DOWNLOAD_DIRECTORY for this run. Unset keeps the configured '
+            'directory, or ./Libby_Audiobook_Downloads when that is unset too.'
+        ),
+    )
+    parser.add_argument(
+        '--set-edition',
+        metavar='TITLE',
+        default=None,
+        help=(
+            'Record the audiobook edition to use for TITLE in that book\'s own '
+            'sync-state record. Needs --media-id; --author is strongly advised. '
+            'Does not sign in to Libby. A running pass picks it up before its next book.'
+        ),
+    )
+    parser.add_argument(
+        '--clear-edition',
+        metavar='TITLE',
+        default=None,
+        help='Remove the edition recorded for TITLE (use --author as with --set-edition).',
+    )
+    parser.add_argument(
+        '--author',
+        default='',
+        help='Goodreads author for --set-edition / --clear-edition (only the last name is keyed).',
+    )
+    parser.add_argument(
+        '--media-id',
+        default=None,
+        help='OverDrive media id of the chosen audiobook edition, for --set-edition or --title.',
+    )
+    parser.add_argument(
+        '--title',
+        metavar='TITLE',
+        default=None,
+        help=(
+            'CLI mode for a book you already borrowed in Libby: list the matching '
+            'audiobook editions, pick one (prompt, --pick N, or --media-id ID), check it is '
+            'on your loans shelf, download and verify it, return it, and record the pick. '
+            'Never borrows. Uses its own browser, display (:67) and log (libby_cli.log).'
+        ),
+    )
+    parser.add_argument('--pick', type=int, default=None,
+                        help='With --title, the edition number from the list.')
+    parser.add_argument('--list-only', action='store_true',
+                        help='With --title, only list the editions; touch nothing else.')
+    parser.add_argument('--headless', action='store_true',
+                        help='Hands-on modes (CLI mode, --title, and interactive mode): run Chrome headless, with no screen.')
+    parser.add_argument('--display', default=None, metavar='X',
+                        help='Hands-on modes: use this X display (for example :0). Never the sync loop\'s :66. '
+                             'Without a flag the real screen (DISPLAY or WAYLAND_DISPLAY) is used when reachable, '
+                             'else a private Xvfb.')
+    parser.add_argument('--private-display', action='store_true',
+                        help='Hands-on modes: start a private Xvfb (the first free display from :67) '
+                             'even when a real screen exists.')
+    parser.add_argument(
+        '--edition-note',
+        default='',
+        help='Optional note stored with --set-edition (for example the narrator).',
+    )
+    parser.add_argument(
+        '--forget-book',
+        metavar='TITLE',
+        default=None,
+        help=(
+            'Let automatic mode borrow and download TITLE again: clears its ledger entry, completed record, '
+            'history skip and failed-download count (use --author as with --set-edition). Deletes no files.'
+        ),
+    )
+    parser.add_argument(
+        '--ledger',
+        metavar='PATH',
+        default=None,
+        help=(
+            'Ledger file of finished books (default: .libby-downloaded.json in the audiobooks root; '
+            'also LIBBY_LEDGER_FILE).'
+        ),
+    )
+    args = parser.parse_args(argv)
+    led.set_cli_override(args.ledger)
+    if args.forget_book is not None:
+        if args.sync or args.list_goodreads or args.title is not None or args.set_edition is not None \
+                or args.clear_edition is not None:
+            print('--forget-book cannot be combined with --sync, --list-goodreads, --title, or the edition commands.')
+            return 2
+        return cmd_forget(args)
+    screen_flags = bool(args.display or args.private_display or args.headless)
+    if screen_flags and (args.sync or args.list_goodreads):
+        print('--display, --private-display, and --headless are for the hands-on modes '
+              '(--title, CLI mode, and interactive mode). Automatic mode stays on its own display.')
+        return 2
+    if args.title is not None:
+        if args.set_edition is not None or args.clear_edition is not None or args.sync or args.list_goodreads:
+            print('--title cannot be combined with --sync, --list-goodreads, or the edition commands.')
+            return 2
+        return cmd_cli(args)
+    if args.set_edition is not None or args.clear_edition is not None:
+        return cmd_edition(args)
+    if args.list_goodreads and args.sync:
+        print('Pass either --list-goodreads or --sync, not both.')
+        return 2
+    if args.list_goodreads:
+        return cmd_list_goodreads()
+    if args.sync:
+        from libby_sync import resolve_recheck_days
+        try:
+            recheck_days = resolve_recheck_days(args.recheck_days)
+        except ValueError as exc:
+            print(exc)
+            return 2
+        code = run(
+            sync=True, audiobooks_root=args.audiobooks_root,
+            recheck_days=recheck_days, limit=args.limit,
+        )
+        return code if isinstance(code, int) else 1
+    return cmd_interactive(args)
+
+
+# --- How to Run ---
+if __name__ == "__main__":
+    _target = log_target_for_argv(sys.argv[1:])
+    if _target is None:
+        # Edition bookkeeping only edits the state file. No log.
+        sys.exit(main())
+    sys.exit(run_with_log(_target[0], _target[1], main))

@@ -1,98 +1,282 @@
-# Libby Audiobook Downloader Script
+# Libby Audiobook Downloader
 
-This Python script automates the process of logging into Libby (libbyapp.com), navigating to your bookshelf, selecting an audiobook, and downloading its audio parts. It uses Playwright for browser automation.
+## What it does
 
-## Features
+This downloads audiobooks from a Libby account (libbyapp.com). It signs in with a library card, reads a public Goodreads "Want to Read" shelf, and for each title either borrows the audiobook, places a hold, or waits and checks again later. Borrowed audiobooks are saved as `Part_NN.mp3` files in a Libation-style folder, then the loan is returned.
 
-* Automated login to Libby.
-* Dynamic selection of your library card usage option (stored for future runs).
-* Lists audiobooks on your shelf for interactive selection.
-* Downloads individual MP3 parts of the selected audiobook.
-* Attempts to retrieve any missing parts by navigating backward in the player.
-* Organizes downloads in Libation-style folders: `{Author fileAs}/{Series}/{#}_{Title}/Part_NN.mp3` when series metadata is available, otherwise `{Author fileAs}/{Title}/`. Colons and other unsafe characters are stripped from folder names for Android MTP compatibility.
-* Downloads the cover image from OverDrive metadata into each book folder as `cover.jpg` (or `.png`/`.webp`).
-* Configuration details (library card, PIN, library name, download directory) are stored securely in a `libby_config.json` file after the first run.
+The browser is a visible Chrome window driven by Playwright with stealth settings, so the site sees an automated session.
 
-## Prerequisites
+> **Use your own card, and keep the files to yourself.** Automating Libby may conflict with the OverDrive and Libby terms, and it can get a card's web access limited. Use only your own card. Downloads are for your own personal listening. Do not share, upload, or redistribute them. This project is not affiliated with or endorsed by Libby, OverDrive, or any library.
 
-Before running the script, ensure you have the following installed:
+Two ways to keep it running after the first pass: a managed host with no systemd calls `scripts/libby-start.sh --ensure` from an hourly scheduler, and a Linux server you control runs the same loop under the systemd unit in `deploy/systemd/`. Both are described below. Cloning the repo is enough for either one; nothing in the scripts is tied to a particular machine, display, or network share.
 
-* **Python 3.8+**: Download from [python.org](https://www.python.org/downloads/).
-* **`pip`**: Python's package installer (usually comes with Python).
-* **`playwright`**: For browser automation.
-* **`requests`**: For handling HTTP requests (though direct MP3 downloads are handled by Playwright's response).
-* **`playwright-stealth`**: To help evade bot detection.
-* **Chromium browser drivers**: Required by Playwright.
+An empty shelf is a normal shelf, not an error. The library card is logged as its last four digits. The PIN line is `PIN: set`.
 
-## Installation
+## Requirements
 
-1.  **Clone or download** the `libby_download.py` script to your local machine.
+* Linux, Python 3.8+, and `python3-venv`
+* The packages in `requirements.txt` (`playwright==1.66.0`, `requests==2.34.2`, `playwright-stealth==2.0.3`)
+* Playwright's Chromium build
+* `xvfb`, unless you already have a display and set `LIBBY_XVFB=0`
+* `rsync` and `ssh` only if you turn on the optional copy hook
+* A public Goodreads profile and a public shelf. Private shelves are not supported. The official Goodreads API has been closed to new keys since December 2020, and the old shelf RSS feed returns 404.
 
-2.  **Open your terminal or command prompt** and navigate to the directory where you saved the script.
+## Get the code
 
-3.  **(Recommended) Create a Python virtual environment** to manage dependencies:
+```bash
+git clone https://github.com/becomesaflame/Libby-audiobook-download.git && cd Libby-audiobook-download
+```
 
-    ```bash
-    python -m venv libby_env
-    ```
+The rest of these steps assume you are in that directory.
 
-4.  **Activate the virtual environment**:
+## Install
 
-    * **On Windows:**
+```bash
+python3 -m venv .venv
+. .venv/bin/activate
+pip install -r requirements.txt
+python -m playwright install --with-deps chromium
+```
 
-        ```bash
-        .\libby_env\Scripts\activate
-        ```
+`--with-deps` installs the system libraries Chromium needs. On Debian and Ubuntu it uses apt and may ask for sudo. If those libraries are already installed, `python -m playwright install chromium` is enough.
 
-    * **On macOS/Linux:**
+## Configuration
 
-        ```bash
-        source libby_env/bin/activate
-        ```
+```bash
+cp libby_config.example.json libby_config.json
+chmod 600 libby_config.json
+```
 
-5.  **Install the required Python packages**:
+Edit `libby_config.json` and replace every placeholder. `chmod 600` keeps it readable only by your user, because the file holds your card number and PIN. The file is gitignored. Do not commit it.
 
-    ```bash
-    pip install playwright requests playwright-stealth
-    ```
+| Key | Meaning |
+| --- | --- |
+| `LIBRARY_CARD_NUMBER` | Your card number. Logs show the last 4 digits only. |
+| `LIBBY_PASSWORD` | Your PIN. The log line is `PIN: set`. |
+| `LIBRARY` | The library name Libby shows. |
+| `LIBBY_LIBRARY_KEY` | The slug in `https://libbyapp.com/library/<key>`. Optional. When it is omitted, `--sync` reads the signed-in page, then `libby_sync_state.json`, then OverDrive. If none of those yield a key, `--sync` stops once. A search URL is never built without a key. |
+| `LIBRARY_SEARCH_RESULT_INDEX` | Which search hit to use when a run asks. `0` is the first. |
+| `LIBRARY_CARD_USAGE_OPTION_INDEX` | Which "Where do you use your library card?" choice to click. `0` is the first. An interactive run can record this for you. |
+| `DOWNLOAD_DIRECTORY` | Fallback download folder. |
+| `AUDIOBOOKS_ROOT` | Folder for Libation-style downloads. Example: `/mnt/nas/audiobooks`. |
+| `GOODREADS_USER_ID` | The number in `https://www.goodreads.com/user/show/<id>`. A profile URL is also accepted. |
+| `GOODREADS_SHELF` | Shelf name. Default `to-read`. |
+| `GOODREADS_METHOD` | `widget` (the method that works) or `rss` (retired; a live fetch reports the 404). |
+| `LIBBY_RECHECK_DAYS` | Days before a title the library does not carry is searched again. Default 30. |
+| `LIBBY_EDITION_OVERRIDES` | Fallback map of a title key (title and author joined with a vertical bar, or the title alone) to an OverDrive media id. The book's own record in the sync state is used first. |
+| `LIBBY_HOLD_LIMIT` / `LIBBY_LOAN_LIMIT` | Account caps. Default 10. |
+| `LIBBY_RESERVE_HOLDS` / `LIBBY_RESERVE_LOANS` | Slots left unused. Default 1 each. |
+| `LIBBY_LEDGER_FILE` | Path to the finished-book ledger. Empty uses `.libby-downloaded.json` in the output root. |
+| `LIBBY_EXISTING_BOOK_ROOTS` | Extra folders of books you already have. A complete folder there counts as finished. |
+| `LIBBY_HISTORY_CHECK` | Read Libby's Timeline before a new borrow or hold. `true` by default. Set `false` to skip it. |
 
-6.  **Install Playwright's browser drivers**:
+Download folder precedence:
 
-    ```bash
-    playwright install --with-deps
-    ```
+1. `--audiobooks-root`
+2. `LIBBY_AUDIOBOOKS_ROOT`
+3. `LIBBY_DOWNLOAD_DIRECTORY`
+4. `AUDIOBOOKS_ROOT` in `libby_config.json`
+5. `DOWNLOAD_DIRECTORY` in `libby_config.json`
+6. `./Libby_Audiobook_Downloads` when none of those are set
 
-    This command will install Chromium and its necessary dependencies.
+A command-line or environment override is not written back over a saved `DOWNLOAD_DIRECTORY`.
 
-7.  **Install Playwright chrome browser**:
+Script settings (display, virtualenv, sleeps, the copy hook) live in the environment or in `scripts/libby-sync.env`. Copy `scripts/libby-sync.env.example` and uncomment what you need. That file is gitignored. If it names a push host, lock it the same way the config is locked:
 
-    ```bash
-    playwright install chrome
-    ```
+```bash
+chmod 600 scripts/libby-sync.env
+```
 
-## Usage
+## First run
 
-1.  **Run the script from your activated virtual environment**:
+With the virtualenv activated:
 
-    ```bash
-    python libby_download.py
-    ```
+```bash
+python libby_download.py --list-goodreads
+python libby_download.py --sync --limit 3
+```
 
-2.  **First Run Configuration**:
-    * The first time you run the script, it will prompt you for your `LIBRARY_CARD_NUMBER`, `LIBBY_PASSWORD` (PIN), `LIBRARY` name (e.g., "Boston Public Library"), and `DOWNLOAD_DIRECTORY`.
-    * It will also dynamically fetch and list options for "Where do you use your library card?" and ask you to select one by number.
-    * This information will be saved to `libby_config.json` in the same directory as the script. **Do not share this file.**
+`--list-goodreads` only reads the public shelf. Exit `0` means the profile count was met, `2` means config is missing or unreadable, `3` means Goodreads could not be read, `4` means the harvest was short of the profile count.
 
-3.  **Subsequent Runs**:
-    * On subsequent runs, the script will load the saved configuration from `libby_config.json`.
-    * It will then list the audiobooks currently on your Libby shelf and prompt you to enter the number corresponding to the audiobook you wish to download.
+`--sync --limit 3` is the first live pass: three Want to Read titles, then stop. When that looks right, start the loop with `--ensure` or the systemd unit and drop the limit.
 
-## Troubleshooting & Debugging
+An interactive `python libby_download.py` (no flags) still signs in and asks which shelf audiobook to download. That path can also prompt for the card, PIN, library, and card-usage choice and save them.
 
-* **`HEADLESS_MODE = False`**: In the `libby_download.py` script, set `HEADLESS_MODE = False` at the top of the file. This will make Playwright launch a visible browser window, allowing you to observe the automation steps and identify where issues might occur.
+## Quick start on a managed bot environment
 
-* **Network Inspection**: While the browser is open (in non-headless mode), press `F12` to open Developer Tools and navigate to the "Network" tab. This can help you see which requests are failing (e.g., `403 Forbidden` responses) and compare them to successful manual browser interactions.
+Use this when the machine has no systemd and no cron, and something else wakes up once an hour (a bot routine, or cron if the host has it).
 
-* **Libby Account Access**: If you encounter `403 Forbidden` errors even when manually interacting with the Playwright-launched browser, or if you cannot access Libby audiobooks on the web in any browser, the issue might be a server-side block on your account's web access. In such cases, you will need to contact Libby/OverDrive support directly to resolve the issue.
+The hourly job only needs to start the loop if it is not already running:
 
-* **Selector Changes**: Websites can change their HTML structure. If the script stops working, it's possible that a button or input field's selector has changed. You might need to inspect the Libby website's elements using browser developer tools (F12) and update the corresponding selectors in the `libby_download.py` script.
+```bash
+/path/to/Libby-audiobook-download/scripts/libby-start.sh --ensure
+```
+
+`--ensure` takes a lock, checks the pid file, and does nothing if the loop is already up. The loop itself sleeps between passes (`LIBBY_SLEEP_OK`, default 6 hours, or `LIBBY_SLEEP_FAIL`, default 10 minutes, after a failed pass). The hourly call is what brings it back after a reboot.
+
+The script starts Xvfb on `LIBBY_DISPLAY` (default `:99`). Logs from this mode go to `$LIBBY_HOME/logs/libby-start.log`. `LIBBY_HOME` defaults to the repo directory.
+
+## Self-hosted on your own Linux server
+
+Install the `xvfb` package. The clone, virtualenv, and `libby_config.json` are the steps above. Copy the unit and replace `YOUR_USER` and every `/path/to/Libby-audiobook-download`:
+
+```bash
+sudo cp deploy/systemd/libby-downloader.service /etc/systemd/system/libby-downloader.service
+sudoedit /etc/systemd/system/libby-downloader.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now libby-downloader.service
+journalctl -u libby-downloader.service -f
+```
+
+`ExecStart` is `scripts/libby-start.sh --foreground`. That runs the loop in the foreground and writes to stdout, which systemd sends to the journal. The stall watchdog watches a heartbeat file the pass touches on every write, so it still notices a hung pass when stdout is the journal rather than a file.
+
+The unit waits for `network-online.target`, restarts on failure, and reads `scripts/libby-sync.env` when that file exists (`EnvironmentFile=-...`). It does not start a desktop session. `libby-start.sh` launches Xvfb on `LIBBY_DISPLAY`. Do not point `DISPLAY` at a session the machine parks when it is idle.
+
+## Updating
+
+From the repo, with the same virtualenv:
+
+```bash
+git pull
+. .venv/bin/activate
+pip install -r requirements.txt
+```
+
+If the Playwright version in `requirements.txt` changed, install Chromium again:
+
+```bash
+python -m playwright install --with-deps chromium
+```
+
+Then restart the loop.
+
+On systemd:
+
+```bash
+sudo systemctl restart libby-downloader.service
+```
+
+The `--ensure` setup has no stop flag. `--foreground` writes its pid to `libby-start.pid` (`$LIBBY_HOME/libby-start.pid`; `LIBBY_HOME` defaults to the repo) and deletes that file when it exits. Stop the loop with:
+
+```bash
+kill "$(cat libby-start.pid)"
+```
+
+The next hourly `scripts/libby-start.sh --ensure` starts a new loop. To start one immediately, run `--ensure` after that pid file is gone.
+
+`libby_config.json`, `libby_sync_state.json`, `scripts/libby-sync.env`, and `locks/` are gitignored, so a pull leaves them in place.
+
+## How sync behaves
+
+```bash
+python libby_download.py --sync
+```
+
+There is no prompt and no confirm flag. For each Want to Read title:
+
+1. Skip it when the state file says it was downloaded and the loan was returned. A completed record stays finished even if the files were moved. See [Avoiding re-downloads](#avoiding-re-downloads).
+2. If it is already borrowed, download it (when the files are not already verified) and return the loan.
+3. If it is already on hold and still waiting, leave that hold. Do not place a duplicate, and do not cancel it.
+4. If the hold is ready, or the audiobook is available now, borrow it, download it, and return it.
+5. If the library carries it but it is not available, place a hold. A hold is placed only when current holds are below `LIBBY_HOLD_LIMIT - LIBBY_RESERVE_HOLDS` (one slot stays free). A borrow happens only when current loans are below `LIBBY_LOAN_LIMIT - LIBBY_RESERVE_LOANS`.
+6. If the library does not carry it, record `last_checked` and skip it until `LIBBY_RECHECK_DAYS` (default 30, or `--recheck-days`). The next search borrows it if it is available, or places a hold if it is carried but unavailable.
+
+A shelf loan or hold is decided before the not-owned timer. A failed search, a timeout, or a page that is still loading does not start that timer. Only a confirmed "not carried" result does.
+
+A short download is left checked out so the next run can retry. If the files verify but the return fails, the next run only retries the return.
+
+Holds and borrows click Libby's own confirm button. That is the site finishing the action, not an operator prompt.
+
+Search opens `https://libbyapp.com/search/<library-key>/search/query-<text>/format-audiobook/page-1`. Before that, the OverDrive media API can say whether the audiobook is owned and available. Borrowing and holds still happen in Libby. Results are read from the search-route tile list after the page has settled. A matching tile is acted on in place: Borrow, Place Hold, or Notify Me. Notify Me, or no audiobook tile once the search has settled, counts as not carried.
+
+### Automatic mode
+
+`--sync` is automatic. When several audiobook editions match one title and author, a recorded edition or `LIBBY_EDITION_OVERRIDES` still pins one edition. Otherwise the edition policy applies: borrow the first edition that is available now, or else place a hold on every edition that fits in the hold reserve, and cancel the other holds once one is granted. The loan reserve still defers a borrow that would use the free loan slot. Each of these decisions is a log line starting with `[edition]`, with the title and the OverDrive id. A book that is already finished is not borrowed or held again. See [Avoiding re-downloads](#avoiding-re-downloads).
+
+### Interactive mode
+
+`python libby_download.py` with no flags is interactive mode. It lists the audiobooks on your loans and downloads the one you pick. It uses your real screen when one is reachable, and a private screen otherwise. `--display`, `--private-display`, and `--headless` force that choice. It appends to `libby_interactive.log`. It is safe to run while the sync loop is running: a per-book claim under `locks/` makes the loop skip a book interactive mode is handling. If the book is already in the state file, the ledger, or a complete folder, it prints a `[ledger]` warning and still downloads.
+
+### CLI mode
+
+CLI mode is for an edition you borrowed yourself. It never borrows or places a hold. It checks that your pick is already on loan, then downloads it, verifies it, and returns it.
+
+```bash
+python libby_download.py --title "Title" --author "Author" --list-only
+python libby_download.py --title "Title" --author "Author" --pick N
+python libby_download.py --title "Title" --author "Author" --media-id ID
+```
+
+It uses your real screen when one is reachable, and a private screen otherwise. `--display`, `--private-display`, and `--headless` force that choice. It appends to `libby_cli.log`. It is safe to run while the sync loop is running: a per-book claim under `locks/` makes the loop skip a book CLI mode is handling. If the book is already known, including on Libby's Timeline, it prints a `[ledger]` warning and still downloads.
+
+### Choosing an edition
+
+When more than one audiobook matches, automatic mode uses the edition policy unless a pick is already recorded. Precedence is the book's own record in `libby_sync_state.json`, then `LIBBY_EDITION_OVERRIDES`, then that policy. A CLI mode download overrides an automatic pick by writing that record. Set or clear a record without signing in:
+
+```bash
+python libby_download.py --set-edition "The Unwanteds" --author "Lisa McMann" --media-id 534859
+python libby_download.py --clear-edition "The Unwanteds" --author "Lisa McMann"
+```
+
+State is `libby_sync_state.json` next to the script (gitignored). It is rewritten after each title. Exit codes: `0` every title was handled, `1` one or more titles failed or sign-in did not finish, `2` config is incomplete, `3` Goodreads could not be read.
+
+The widget harvest walks several sort orders, then a few random samples, until the public profile count is met or it has made 40 requests. Requests are one second apart. Pass `--limit N` to process only the first N titles.
+
+Diagnostic screenshots go to `./debug`, not the audiobooks folder. Part files land in `{Author}/{Series}/{#}_{Title}/Part_NN.mp3` (or `{Author}/{Title}/` when there is no series). A cover image is saved in the same folder when OverDrive has one.
+
+## Avoiding re-downloads
+
+Automatic mode does not borrow, download, and return the same book twice. Before any new borrow or hold, a book counts as finished when any of these is true, in this order:
+
+1. **State file.** The title is under `completed` in `libby_sync_state.json`. That record stays finished if the files were moved or deleted.
+2. **Ledger.** `.libby-downloaded.json` in the output root lists every book this tool downloaded, including ones from CLI mode and interactive mode. It is merged into the state file at the start of each pass. The path is `--ledger`, then `LIBBY_LEDGER_FILE`, then the output root. A book is recorded only after the download verifies. Entries match on title and author, and on the OverDrive id when one was stored.
+3. **Existing folder.** A complete `Author/[Series/]Title` folder with audio files, in the output root or in any folder named by `LIBBY_EXISTING_BOOK_ROOTS`, counts as done. A gap in the `Part_NN` files does not.
+4. **Libby history.** The Timeline at `libbyapp.com/timeline` is read once per pass. A title borrowed before as an audiobook is not borrowed or held again. The log line starts with `[history]`, and the book is stored under `skipped` with reason `history`. The Timeline has borrows only, no returns and no media ids, and a title match can be wrong, so this is a backstop. If it cannot be read, that pass skips the check. A loan already on the shelf, or a hold that is ready, is not blocked by history. Set `LIBBY_HISTORY_CHECK` to `false` to turn it off.
+5. **Attempts cap.** Each failed download counts. After 3 failures the book is not borrowed again (`skip_attempts`).
+
+Holds and loans that are already on the shelf for a finished book are left in place. They are not cancelled.
+
+To download a book again on purpose:
+
+```bash
+python libby_download.py --forget-book "Title" --author "Author"
+```
+
+That removes it from the ledger and from the state file's completed, skipped, error, attempts, and deferred records, and marks it allowed. The allowed mark also beats an existing folder. The mark is cleared once the book has been downloaded again.
+
+Restart the loop after you update. A pass that was already running does not read the ledger.
+
+## Optional NAS copy
+
+Verified book folders can be copied somewhere else after a pass. Nothing is copied unless you set a destination. Nothing is deleted, and files that already exist at the destination are left as they are.
+
+Either set a generic rsync target:
+
+```bash
+LIBBY_RSYNC_TARGET=user@host:/mnt/nas/audiobooks
+```
+
+or set both of:
+
+```bash
+LIBBY_PUSH_HOST=nas-host
+LIBBY_PUSH_DEST=/mnt/nas/audiobooks
+```
+
+`LIBBY_PUSH_SOURCE` defaults to `AUDIOBOOKS_ROOT` or `DOWNLOAD_DIRECTORY` from `libby_config.json`. During the sleep between passes the loop runs the copy again every `LIBBY_PUSH_INTERVAL` seconds (default 120) so a book that failed to copy is retried without a second service. A folder is marked in `pushed_books.txt` only after the destination listing matches.
+
+## Troubleshooting
+
+* **The loop is not running.** On a bot host, run `scripts/libby-start.sh --ensure` and read `$LIBBY_HOME/logs/libby-start.log`. On systemd, use `systemctl status libby-downloader.service` and `journalctl -u libby-downloader.service`.
+* **A pass sits and then dies with `WATCHDOG`.** The pass did not write anything for `LIBBY_STALL_SECONDS` (default 1200). The next loop starts after `LIBBY_SLEEP_FAIL`.
+* **`Xvfb is not installed`.** Install the `xvfb` package, or set `LIBBY_XVFB=0` and `DISPLAY` to a display you control.
+* **`--sync` exits 2 about the library key.** Set `LIBBY_LIBRARY_KEY` to the slug in your Libby library URL.
+* **Every title fails at search.** The search URL must contain the library key. A spinner or a missing results list is a retry, not "not owned."
+* **Goodreads exits 3 or 4.** The shelf and the profile have to be public. Run `--list-goodreads` again; a short harvest is safe to repeat.
+* **Holds or loans are not placed near the cap.** One hold slot and one loan slot are left free on purpose (`LIBBY_RESERVE_HOLDS`, `LIBBY_RESERVE_LOANS`).
+* **Chrome opens where you can see it.** `HEADLESS_MODE` in `libby_download.py` stays false. On a server, that window is on the Xvfb display, not on your laptop.
+* **Selectors.** Libby changes its pages. Search, hold, borrow, and return controls are marked `LIVE TEST` in `libby_download.py`.
+
+## License
+
+MIT. Copyright (c) 2026 Spark. See [LICENSE](LICENSE).
