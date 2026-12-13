@@ -1,6 +1,12 @@
 # Generic unit. Copy to /etc/systemd/system/libby-downloader.service and edit
 # every placeholder before enabling.
 #
+# User= must be an account that can read AND write the repository directory: the loop keeps
+# libby_sync_state.json, locks/, logs/ and its pid files there (or in LIBBY_HOME, if you set it),
+# and the books go to the output folder from libby_config.json. The virtualenv, Playwright's browser
+# cache (~/.cache/ms-playwright for that user) and Google Chrome (if you use it) must be installed
+# for that same user. See the README, "Self-hosted on your own Linux server".
+#
 # This unit does not start a desktop session. scripts/libby-start.sh launches
 # Xvfb on LIBBY_DISPLAY (default :99) for Chrome. Install the xvfb package.
 # Do not point DISPLAY at a session the machine parks when it is idle.
@@ -20,10 +26,11 @@ User=YOUR_USER
 WorkingDirectory=/path/to/Libby-audiobook-download
 EnvironmentFile=-/path/to/Libby-audiobook-download/scripts/libby-sync.env
 ExecStart=/path/to/Libby-audiobook-download/scripts/libby-start.sh --foreground
+# Stops the pass, its browser, the Xvfb and the book claims before systemd's own cleanup.
+ExecStop=/path/to/Libby-audiobook-download/scripts/libby-start.sh --stop
+TimeoutStopSec=60
 Restart=on-failure
 RestartSec=30
-StandardOutput=journal
-StandardError=journal
 
 [Install]
 WantedBy=multi-user.target

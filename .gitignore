@@ -1,6 +1,6 @@
 libby_config.json
 libby_sync_state.json
-libby_run.log
+*.log
 logs/
 snapshots/
 debug/

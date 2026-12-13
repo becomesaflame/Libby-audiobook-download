@@ -43,6 +43,31 @@ SOURCE_NEPHILA = 'nephila-existing'
 SOURCE_PUSHED = 'pushed-books'
 
 
+# Dry run: nothing under the output root, the state file or the ledger may be written.
+_READ_ONLY = False
+
+
+def set_read_only(flag):
+    global _READ_ONLY
+    _READ_ONLY = bool(flag)
+
+
+def is_read_only():
+    return _READ_ONLY
+
+
+@contextlib.contextmanager
+def read_only_mode(flag=True):
+    """Read-only while inside the block. Never switches off an outer read-only block."""
+    global _READ_ONLY
+    previous = _READ_ONLY
+    _READ_ONLY = bool(flag) or previous
+    try:
+        yield
+    finally:
+        _READ_ONLY = previous
+
+
 def utc_stamp(now=None):
     return str(now) if now else time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
 
@@ -184,6 +209,8 @@ def load_ledger(path):
 
 
 def _write(path, books):
+    if _READ_ONLY:
+        return
     temporary = f'{path}.{os.getpid()}.tmp'
     with open(temporary, 'w') as handle:
         json.dump({'version': LEDGER_VERSION, 'books': books}, handle, indent=2, sort_keys=True)
@@ -197,6 +224,8 @@ def _read_for_update(path):
         data = _read(path)
     except (OSError, ValueError):
         backup = f'{path}.corrupt-{time.strftime("%Y%m%d-%H%M%S")}'
+        if _READ_ONLY:
+            return {}
         try:
             os.replace(path, backup)
             print(f"[ledger] {path} was unreadable; moved it to {backup} and started a new ledger.")
@@ -252,6 +281,8 @@ def record_book(path, title, author, source, media_ids=(), book_path='', parts=0
 
 def record_books(path, items, now=None):
     """Add or update several books with one read and one write. Returns their keys."""
+    if _READ_ONLY:
+        return []
     stamp = utc_stamp(now)
     with _ledger_lock(path):
         books = _read_for_update(path)
@@ -263,6 +294,8 @@ def record_books(path, items, now=None):
 
 def forget_book(path, title, author=''):
     """Remove a book from the ledger. Returns True when an entry was removed."""
+    if _READ_ONLY:
+        return False
     key = book_key(title, author)
     requested = match_keys(title, author)
     with _ledger_lock(path):

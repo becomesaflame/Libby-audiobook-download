@@ -75,6 +75,8 @@ sys.stderr = Mask(sys.__stderr__)
 
 import libby_download as ld  # noqa: E402
 
+ld.install_termination_handlers()  # SIGTERM from libby-start.sh --stop closes the browser and releases claims
+
 args = ["--sync"]
 recheck = os.environ.get("LIBBY_RECHECK_DAYS")
 if recheck in (None, ""):

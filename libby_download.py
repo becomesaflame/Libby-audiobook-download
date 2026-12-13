@@ -1,9 +1,17 @@
+import sys
+
+if sys.version_info < (3, 10):
+    sys.exit('This tool needs Python 3.10 or newer (this is Python %d.%d). Install a newer Python and '
+             'recreate the virtualenv.' % sys.version_info[:2])
+
 import atexit
 import contextlib
 import fcntl
+import functools
 import os
 import re
-import sys
+import shutil
+import signal
 import time
 import urllib.parse
 import base64
@@ -14,6 +22,122 @@ import threading # Import threading for the lock
 import libby_ledger as led
 from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeoutError
 from playwright_stealth import Stealth # Import the stealth library
+
+class DryRunViolation(RuntimeError):
+    """A step that changes the Libby account (or downloads a book) was reached during --dry-run."""
+
+
+def mutates_account(what):
+    """Decorator: the function changes Libby or downloads files, so --dry-run must never reach it."""
+    def decorate(func):
+        @functools.wraps(func)
+        def wrapper(*args, **kwargs):
+            if led.is_read_only():
+                raise DryRunViolation(f"--dry-run must not {what}")
+            return func(*args, **kwargs)
+        return wrapper
+    return decorate
+
+
+def install_termination_handlers():
+    """Turn SIGTERM and SIGHUP into a normal exit so the browser, Xvfb and book claims are cleaned up."""
+    def _terminate(signum, _frame):
+        raise SystemExit(128 + signum)
+    for name in ('SIGTERM', 'SIGHUP'):
+        try:
+            signal.signal(getattr(signal, name), _terminate)
+        except (ValueError, OSError, AttributeError):
+            pass  # not the main thread, or not available here
+
+
+# --- Which browser drives Libby ---
+# BROWSER_CHANNEL in libby_config.json (or LIBBY_BROWSER_CHANNEL in the environment):
+#   auto (default)  Google Chrome when it is installed, otherwise Playwright's bundled Chromium
+#   chrome          Google Chrome only (also: chrome-beta, msedge, and the other Playwright channels)
+#   chromium        Playwright's bundled Chromium only
+CHROME_PATHS = ('/opt/google/chrome/chrome', '/usr/bin/google-chrome', '/usr/bin/google-chrome-stable',
+                '/usr/local/bin/google-chrome')
+
+
+def chrome_installed(exists=os.path.exists, which=shutil.which):
+    return any(exists(path) for path in CHROME_PATHS) or any(which(name) for name in ('google-chrome', 'google-chrome-stable'))
+
+
+def browser_channel_setting(cfg=None, environ=None):
+    environ = os.environ if environ is None else environ
+    raw = environ.get('LIBBY_BROWSER_CHANNEL') or (cfg or {}).get('BROWSER_CHANNEL') or 'auto'
+    return str(raw).strip().lower() or 'auto'
+
+
+def resolve_browser_channel(cfg=None, environ=None, installed=None):
+    """(channel, label): channel is None for Playwright's bundled Chromium."""
+    setting = browser_channel_setting(cfg, environ)
+    if setting == 'auto':
+        if (installed or chrome_installed)():
+            return 'chrome', 'Google Chrome'
+        return None, "Playwright's bundled Chromium (Google Chrome is not installed)"
+    if setting in ('chromium', 'bundled', 'playwright'):
+        return None, "Playwright's bundled Chromium"
+    return setting, f'browser channel {setting}'
+
+
+def browser_launch_help(channel, error_text=''):
+    """Plain-language next step for a browser that would not start, or ''."""
+    text = (error_text or '').lower()
+    if 'xserver' in text or 'missing x server' in text or '$display' in text:
+        return ("The browser needs a screen. --sync starts a private Xvfb by itself when DISPLAY is not set "
+                "(install the xvfb package: sudo apt install xvfb). For the other modes set DISPLAY, or use "
+                "--private-display.")
+    if "executable doesn't exist" in text or 'is not found' in text or 'distribution' in text \
+            or 'not installed' in text or 'no such file' in text:
+        if channel:
+            return (f"The browser '{channel}' is not installed. Install Google Chrome, then run again:\n"
+                    "  python -m playwright install --with-deps chrome\n"
+                    "  (Debian/Ubuntu alternative: wget https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb"
+                    " && sudo apt install ./google-chrome-stable_current_amd64.deb)\n"
+                    "Or use Playwright's Chromium instead: python -m playwright install --with-deps chromium, "
+                    'then set "BROWSER_CHANNEL": "chromium" in libby_config.json (or LIBBY_BROWSER_CHANNEL=chromium).')
+        return ("Playwright's Chromium is not installed. Run: python -m playwright install --with-deps chromium\n"
+                "(or install Google Chrome and set BROWSER_CHANNEL to chrome).")
+    return ''
+
+
+def launch_browser(p, headless=False, extra_args=(), cfg=None):
+    """Start the browser on the chosen channel. Prints what to do when it cannot start."""
+    channel, label = resolve_browser_channel(config if cfg is None else cfg)
+    options = {
+        'headless': bool(headless),
+        'args': ["--no-sandbox", "--disable-setuid-sandbox"] + list(extra_args or ()),
+    }
+    if channel:
+        options['channel'] = channel
+    print(f"Browser: {label}.")
+    try:
+        return p.chromium.launch(**options)
+    except Exception as exc:
+        hint = browser_launch_help(channel, str(exc))
+        if hint:
+            print(hint)
+        raise
+
+
+def prepare_sync_display(environ=None, x_reachable=None, free=None):
+    """A screen for automatic mode. Returns a DisplayHandle to close later, or None.
+
+    A DISPLAY that answers is used as it is (the loop and the systemd unit set one). With none, or one that
+    does not answer, a private Xvfb is started on the first free display from :67 (never :66).
+    """
+    environ = os.environ if environ is None else environ
+    reachable = x_reachable or x_display_reachable
+    shown = environ.get('DISPLAY') or ''
+    if shown and reachable(shown):
+        return None
+    why = f'DISPLAY={shown} is not reachable' if shown else 'no DISPLAY is set'
+    plan = DisplayPlan('private', (free or free_private_display)(), reason=f'{why}, so a private screen is used')
+    handle = apply_display_plan(plan)
+    print(plan.describe())
+    return handle
+
 
 
 def share_entrypoint_module(entrypoint=None):
@@ -40,6 +164,7 @@ if __name__ == '__main__':
 # --- Configuration File Path ---
 CONFIG_FILE = 'libby_config.json'
 RUN_LOG_FILE = 'libby_run.log'
+DRY_RUN_LOG_FILE = 'libby_dry_run.log'
 
 
 class _Tee:
@@ -1241,6 +1366,7 @@ def click_open_audiobook(page, tile=None):
     return False
 
 
+@mutates_account('click Borrow on a hold')
 def borrow_audiobook_hold(page, tile, title):
     """Click Borrow on a hold tile and wait until Libby shows it as a loan.
 
@@ -2628,6 +2754,7 @@ def _search_and_open_audiobook(page, title, author):
     return None, last_status
 
 
+@mutates_account('place a hold or borrow')
 def place_audiobook_hold(page, title, author='', allow_borrow=True, hold_guard=None):
     """Search Libby for an audiobook and place a hold.
 
@@ -2815,6 +2942,7 @@ def _loan_entries(page):
     return entries
 
 
+@mutates_account('return a loan')
 def return_audiobook_loan(page, title, author='', media_id=None):
     """Return one checked-out audiobook from the shelf.
 
@@ -2951,6 +3079,7 @@ def _matching_shelf_rows(rows, title, author='', media_id=None):
     return matching_entries(rows, title, author)
 
 
+@mutates_account('cancel a hold')
 def cancel_audiobook_hold(page, title, author='', media_id=None):
     """Cancel one audiobook hold from the shelf.
 
@@ -5118,7 +5247,34 @@ def sign_in_to_libby(page, sync=False):
     return True
 
 
-def run(sync=False, audiobooks_root=None, recheck_days=30, limit=None, headless=False, extra_launch_args=()):
+def run(sync=False, audiobooks_root=None, recheck_days=30, limit=None, headless=False, extra_launch_args=(),
+        dry_run=False):
+    """Run automatic mode (sync=True) or the interactive shelf menu. See _run.
+
+    Automatic mode needs a screen: with no usable DISPLAY it starts a private Xvfb for the pass.
+    dry_run=True (automatic mode only) reads Libby and Goodreads and reports; it changes nothing.
+    """
+    handle = None
+    if sync and not headless:
+        try:
+            handle = prepare_sync_display()
+        except FileNotFoundError:
+            print("Xvfb is not installed, and no DISPLAY is set. Install the xvfb package "
+                  "(sudo apt install xvfb), or set DISPLAY to a screen you control.")
+            return EXIT_BROWSER_FAILED
+        except (ValueError, RuntimeError, OSError) as exc:
+            print(f"Could not start a private screen for the browser: {exc}")
+            return EXIT_BROWSER_FAILED
+    try:
+        with led.read_only_mode(bool(dry_run) and sync):
+            return _run(sync=sync, audiobooks_root=audiobooks_root, recheck_days=recheck_days, limit=limit,
+                        headless=headless, extra_launch_args=extra_launch_args)
+    finally:
+        if handle is not None:
+            handle.close()
+
+
+def _run(sync=False, audiobooks_root=None, recheck_days=30, limit=None, headless=False, extra_launch_args=()):
     """Main function to execute the automation script.
 
     sync=True polls Goodreads and does not prompt. Interactive mode (the shelf
@@ -5142,7 +5298,7 @@ def run(sync=False, audiobooks_root=None, recheck_days=30, limit=None, headless=
             return 2
 
     download_dir = config.get('DOWNLOAD_DIRECTORY')
-    if download_dir and not os.path.exists(download_dir):
+    if download_dir and not os.path.exists(download_dir) and not led.is_read_only():
         os.makedirs(download_dir)
         print(f"Created download directory: {download_dir}")
 
@@ -5152,16 +5308,12 @@ def run(sync=False, audiobooks_root=None, recheck_days=30, limit=None, headless=
     # Initialize Playwright with the stealth plugin
     with Stealth().use_sync(sync_playwright()) as p:
         browser = None # Initialize browser to None for proper cleanup in finally block
-        launch_args = {
-            "headless": HEADLESS_MODE,
-            "args": ["--no-sandbox", "--disable-setuid-sandbox"] + list(extra_launch_args or ()),
-            "channel": "chrome" # Explicitly request the branded Chrome channel
-        }
+        launch_args = {"headless": HEADLESS_MODE, "extra_args": list(extra_launch_args or ())}
 
         def _open_signed_in_page():
             """Launch Chrome, attach the capture handlers, sign in. Returns (browser, page)."""
             print("Launching browser...")
-            new_browser = p.chromium.launch(**launch_args)
+            new_browser = launch_browser(p, **launch_args)
             try:
                 new_page = new_browser.new_page()
                 new_page.set_default_timeout(PLAYWRIGHT_TIMEOUT_MS)
@@ -6019,10 +6171,12 @@ def log_target_for_argv(argv):
     their own log, so neither truncates libby_run.log.
     """
     flags = {a.split('=')[0] for a in argv}
-    if flags & {'--set-edition', '--clear-edition', '--forget-book'}:
+    if flags & {'--set-edition', '--clear-edition', '--forget-book', '--list-goodreads', '-h', '--help'}:
         return None
     if '--title' in flags:
         return CLI_LOG_FILE, 'a'
+    if '--sync' in flags and '--dry-run' in flags:
+        return DRY_RUN_LOG_FILE, 'w'  # a dry run must not overwrite the real pass's log
     if '--sync' in flags:
         return RUN_LOG_FILE, 'w'
     return INTERACTIVE_LOG_FILE, 'a'
@@ -6292,11 +6446,7 @@ def run_cli(title, author='', pick=None, media_id=None, list_only=False, audiobo
         def browser_factory():
             manager = Stealth().use_sync(sync_playwright())
             p = manager.__enter__()
-            browser = p.chromium.launch(
-                headless=plan.headless,
-                args=["--no-sandbox", "--disable-setuid-sandbox"] + plan.launch_args,
-                channel="chrome",
-            )
+            browser = launch_browser(p, headless=plan.headless, extra_args=plan.launch_args)
             new_page = browser.new_page()  # a fresh context: no profile shared with the sync loop
             new_page.set_default_timeout(PLAYWRIGHT_TIMEOUT_MS)
             new_page.set_default_navigation_timeout(PLAYWRIGHT_TIMEOUT_MS)
@@ -6572,7 +6722,14 @@ def main(argv=None):
         '--limit',
         type=int,
         default=None,
-        help='With --sync, process only the first N Want to Read titles (for a test pass).',
+        help='With --sync, process only the first N Want to Read titles (for a test pass). Must be 1 or more.',
+    )
+    parser.add_argument(
+        '--dry-run',
+        action='store_true',
+        help=('With --sync: read Libby and Goodreads and report what a real pass would do (borrow, hold, '
+              'download, return, skip and why, edition picks). Borrows, holds, cancels, returns and '
+              'downloads nothing and writes no state or ledger.'),
     )
     parser.add_argument(
         '--audiobooks-root',
@@ -6658,6 +6815,12 @@ def main(argv=None):
         ),
     )
     args = parser.parse_args(argv)
+    if args.limit is not None and args.limit < 1:
+        print(f"--limit must be 1 or more (got {args.limit}). Leave it out to process the whole shelf.")
+        return 2
+    if args.dry_run and not args.sync:
+        print('--dry-run only works with --sync.')
+        return 2
     led.set_cli_override(args.ledger)
     if args.forget_book is not None:
         if args.sync or args.list_goodreads or args.title is not None or args.set_edition is not None \
@@ -6691,7 +6854,7 @@ def main(argv=None):
             return 2
         code = run(
             sync=True, audiobooks_root=args.audiobooks_root,
-            recheck_days=recheck_days, limit=args.limit,
+            recheck_days=recheck_days, limit=args.limit, dry_run=args.dry_run,
         )
         return code if isinstance(code, int) else 1
     return cmd_interactive(args)
@@ -6699,6 +6862,7 @@ def main(argv=None):
 
 # --- How to Run ---
 if __name__ == "__main__":
+    install_termination_handlers()
     _target = log_target_for_argv(sys.argv[1:])
     if _target is None:
         # Edition bookkeeping only edits the state file. No log.

@@ -283,6 +283,8 @@ def _merge_completed(memory, disk):
 
 
 def _atomic_write_state(state, path):
+    if led.is_read_only():
+        return  # --dry-run: the state file is never written
     temporary = f'{path}.{os.getpid()}.tmp'
     payload = {k: v for k, v in state.items() if k not in _MEMORY_ONLY}
     with open(temporary, 'w') as handle:
@@ -560,6 +562,7 @@ def _download_result(ok, path, detail, parts=0, title='', author=''):
     }
 
 
+@ld.mutates_account('download a loan')
 def download_loan_for_sync(page, title, author, opened_from_borrow_success=False, attempts=2, media_id=None):
     """Download one loan, retrying once from the shelf when parts are missing.
 
@@ -1024,6 +1027,165 @@ def _skip_claimed_book(title, author, summary, busy):
     summary['claimed'] = summary.get('claimed', 0) + 1
 
 
+
+def _would(summary, name):
+    summary[name] = summary.get(name, 0) + 1
+
+
+def _dry(message):
+    print(f"  [dry-run] {message}")
+
+
+def _dry_run_place_hold(page, title, author, state, key, at_loan_cap, holds_full, summary, recheck_days):
+    """Read-only: search Libby and say what a real pass would do for a book that is not on the shelf."""
+    pin, where = ld.resolve_edition_override(title, author)
+    try:
+        editions, _query = ld.list_audiobook_editions(page, title, author)
+    except Exception as exc:
+        _dry(f"could not search Libby for '{title}' ({ld.mask_secrets_in_text(str(exc))}); a real pass would retry it.")
+        _would(summary, 'would_retry')
+        return
+    if not editions:
+        _dry(f"no audiobook edition of '{title}' matched in this library's catalog. A real pass would record it "
+             f"as not carried and search again after {recheck_days} day(s) (unless the search did not settle).")
+        _would(summary, 'would_not_carried')
+        return
+    for number, row in enumerate(editions, 1):
+        flag = row.get('available')
+        status = ' — available now' if flag is True else (' — wait list' if flag is False else '')
+        print('    ' + ld.format_edition_line(number, row) + status)
+    candidates = list(editions)
+    if pin:
+        pinned = [e for e in editions if str(e.get('title_id') or '') == str(pin)]
+        if pinned:
+            candidates = pinned
+            edition_log(f"(dry-run) '{title}': pinned OverDrive {pin} ({where}); only that edition would be used.")
+        else:
+            edition_log(f"(dry-run) '{title}': pinned OverDrive {pin} ({where}) is not among the search results.")
+    available = [e for e in candidates if e.get('available') is True]
+    unknown = [e for e in candidates if e.get('available') is None]
+    if available or (unknown and not any(e.get('available') is False for e in candidates)):
+        pick = (available or unknown)[0]
+        mid = str(pick.get('title_id') or '?')
+        if at_loan_cap:
+            _dry(f"would NOT borrow '{title}' now: the loan slot is reserved. It would be deferred to a later pass.")
+            _would(summary, 'would_defer')
+            return
+        how = 'the first available edition' if len(candidates) > 1 else 'the only edition'
+        edition_log(f"(dry-run) '{title}': would borrow OverDrive {mid}, {how}, then download, verify and return it.")
+        _dry(f"would borrow '{title}' (OverDrive {mid}), download its parts, verify them and return the loan.")
+        _would(summary, 'would_borrow')
+        return
+    ids = [str(e.get('title_id') or '?') for e in candidates]
+    if holds_full:
+        _dry(f"would NOT place a hold on '{title}': the hold slot is reserved. It would be deferred to a later pass.")
+        _would(summary, 'would_defer')
+        return
+    if len(ids) > 1:
+        edition_log(f"(dry-run) '{title}': none available; would place a hold on every edition that fits in the hold "
+                    f"reserve ({', '.join('OverDrive ' + i for i in ids)}), then cancel the others once one comes in.")
+    else:
+        edition_log(f"(dry-run) '{title}': not available now; would place a hold on OverDrive {ids[0]}.")
+    _dry(f"would place {len(ids)} hold(s) for '{title}'.")
+    _would(summary, 'would_hold')
+
+
+def _dry_run_book(page, title, author, key, action, payload, finished, state, summary, loans, holds,
+                  at_loan_cap, holds_full, recheck_days):
+    """--dry-run: say what a real pass would do for this book. Changes nothing on the account or on disk."""
+    if action == 'skip_done':
+        summary['skip_done'] += 1
+        record = (finished or {}).get('record') or payload or {}
+        source = (finished or {}).get('source') or 'state'
+        _dry(f"would skip '{title}': already finished ({source}: {record.get('path') or 'no path recorded'}). "
+             "Nothing borrowed, held or downloaded.")
+        if loan_hits_on_shelf(loans, title, author):
+            _dry("it is still on loan in Libby; the loan would be left alone.")
+        if key in (state.get('edition_holds') or {}):
+            if _own_download(payload):
+                _dry("leftover edition holds for it would be cancelled.")
+                _would(summary, 'would_cancel')
+            else:
+                _dry("edition holds exist for it; they would be left in place for you to cancel.")
+        return
+    if action == 'skip_history':
+        summary['skip_history'] = summary.get('skip_history', 0) + 1
+        when = (payload or {}).get('date') or 'an earlier date'
+        _dry(f"would skip '{title}': Libby's Timeline shows it was borrowed on {when} and no failed download of ours "
+             "is waiting to be retried.")
+        return
+    if action == 'skip_attempts':
+        summary['skip_attempts'] = summary.get('skip_attempts', 0) + 1
+        count = (payload or {}).get('attempts') or MAX_DOWNLOAD_ATTEMPTS
+        _dry(f"would skip '{title}': {count} earlier download(s) never verified (limit {MAX_DOWNLOAD_ATTEMPTS}).")
+        return
+    if action == 'skip_not_owned':
+        summary['not_owned'] += 1
+        _dry(f"would skip '{title}': the library did not carry it at the last check "
+             f"({(payload or {}).get('last_checked') or 'unknown'}); searched again after {recheck_days} day(s).")
+        return
+    if action == 'waiting':
+        summary['waiting'] += 1
+        _dry(f"would leave the existing hold on '{title}' alone ({(payload or {}).get('status') or 'waiting'}).")
+        return
+    if action == 'return_only':
+        _dry(f"would return the loan on '{title}' (its files are already verified).")
+        _would(summary, 'would_return')
+        return
+    if action == 'download':
+        _dry(f"'{title}' is on loan: would download its parts, verify them and return the loan.")
+        _would(summary, 'would_download')
+        return
+    if action == 'download_multi':
+        hits = list(payload or [])
+        ids = [str(h.get('title_id') or '') for h in hits]
+        if not all(ids) or len(set(ids)) != len(ids):
+            _dry(f"'{title}' has several loans whose editions cannot be told apart; a real pass would record an error.")
+            return
+        pin = str(((state.get('editions') or {}).get(key) or {}).get('media_id') or '')
+        mid = pin if pin in ids else ids[0]
+        why = 'the pinned edition' if pin and mid == pin else 'the first one on the shelf'
+        edition_log(f"(dry-run) '{title}': {len(hits)} editions on loan ({', '.join(ids)}); would download OverDrive {mid}, "
+                    f"{why}, then return the other loans.")
+        _would(summary, 'would_download')
+        return
+    if action == 'borrow':
+        if at_loan_cap:
+            _dry(f"hold on '{title}' is ready, but the loan slot is reserved; it would be left for a later pass.")
+            _would(summary, 'would_defer')
+        else:
+            _dry(f"hold on '{title}' is ready: would borrow it, download, verify and return it.")
+            _would(summary, 'would_borrow')
+        return
+    if action == 'multi_hold':
+        hits = list(payload or [])
+        ready = [h for h in hits if h.get('ready') or hold_is_ready(h.get('status', ''))]
+        if ready:
+            mid = str(ready[0].get('title_id') or '?')
+            if at_loan_cap:
+                edition_log(f"(dry-run) '{title}': hold on OverDrive {mid} is ready but the loan slot is reserved; "
+                            "it would be left for a later pass.")
+                _would(summary, 'would_defer')
+            else:
+                edition_log(f"(dry-run) '{title}': would borrow OverDrive {mid}, the first edition whose hold came in, "
+                            "then cancel the holds on the other editions.")
+                _would(summary, 'would_borrow')
+            return
+        shelf_ids = [str(h.get('title_id') or '') for h in hits if h.get('title_id')]
+        missing = [m for m in tracked_edition_ids(state, key) if m not in shelf_ids]
+        if missing:
+            edition_log(f"(dry-run) '{title}': edition hold(s) {', '.join(missing)} are not on the shelf; would place them again.")
+            _would(summary, 'would_hold')
+        else:
+            summary['waiting'] += 1
+            _dry(f"would leave the {len(hits)} edition hold(s) on '{title}' alone (none is ready).")
+        return
+    if action == 'place_hold':
+        _dry_run_place_hold(page, title, author, state, key, at_loan_cap, holds_full, summary, recheck_days)
+        return
+    _dry(f"nothing to report for action {action}.")
+
+
 def _sync_one_book(page, title, author, state, state_path, summary,
                    recheck_days=DEFAULT_RECHECK_DAYS, now=None):
     """Handle one Goodreads title. Takes the book's claim first.
@@ -1081,6 +1243,7 @@ def _sync_one_book_claimed(page, title, author, state, state_path, summary,
     if loan_count is not None:
         print(f"  Loans on shelf: {loan_count} of {loan_limit} ({loan_reserve} kept free).")
     hold_guard = None
+    holds_full = False
     if action in ('place_hold', 'multi_hold'):
         hold_reserve = reserve_holds_from_config(getattr(ld, 'config', None))
         hold_counts = shelf_hold_counts(page)
@@ -1097,6 +1260,10 @@ def _sync_one_book_claimed(page, title, author, state, state_path, summary,
 
         holds_full = hold_counts is not None and hold_counts[0] >= hold_limit - hold_reserve
 
+    if led.is_read_only():
+        _dry_run_book(page, title, author, key, action, payload, finished, state, summary, loans, holds,
+                      at_loan_cap, holds_full, recheck_days)
+        return
     if action == 'skip_done':
         summary['skip_done'] += 1
         _note_finished(title, author, finished or {'source': 'state', 'record': payload or {}}, state, state_path,
@@ -1641,7 +1808,19 @@ def adopt_runtime_config(config=None):
 
 
 def sync_goodreads_to_libby(page, state_path=None, recheck_days=DEFAULT_RECHECK_DAYS, config=None,
-                            limit=None, session=None, ledger_path=None):
+                            limit=None, session=None, ledger_path=None, dry_run=False):
+    """One automatic pass. With dry_run=True nothing is borrowed, held, cancelled, returned, downloaded or
+    written: each title is reported as "[dry-run] would ...". --limit must be 1 or more (0 is not "no limit")."""
+    if limit is not None and limit < 1:
+        print(f"--limit must be 1 or more (got {limit}). Leave it out to process the whole shelf.")
+        return 2
+    with led.read_only_mode(bool(dry_run)):
+        return _sync_goodreads_to_libby(page, state_path=state_path, recheck_days=recheck_days, config=config,
+                                        limit=limit, session=session, ledger_path=ledger_path)
+
+
+def _sync_goodreads_to_libby(page, state_path=None, recheck_days=DEFAULT_RECHECK_DAYS, config=None,
+                             limit=None, session=None, ledger_path=None):
     """Poll Goodreads, place holds, download ready audiobooks, return them.
 
     Safe to rerun. Per-title failures are recorded and the loop continues.
@@ -1660,6 +1839,9 @@ def sync_goodreads_to_libby(page, state_path=None, recheck_days=DEFAULT_RECHECK_
 
     active = adopt_runtime_config(config)
     state_path = state_path or SYNC_STATE_FILE
+    if led.is_read_only():
+        print("DRY RUN: nothing will be borrowed, held, cancelled, returned, downloaded or saved. "
+              "Libby is only read.")
     try:
         key = ensure_library_key(active, page=page, state_path=state_path)
     except ld.LibraryKeyError as exc:
@@ -1740,6 +1922,8 @@ def sync_goodreads_to_libby(page, state_path=None, recheck_days=DEFAULT_RECHECK_
             break
     set_context(None)
     print('Sync summary: ' + ', '.join(f'{name}={count}' for name, count in summary.items()))
+    if led.is_read_only():
+        print("DRY RUN finished. Nothing was borrowed, held, cancelled, returned, downloaded or saved.")
     if aborted:
         return ld.EXIT_BROWSER_FAILED
     return 0 if summary['failed'] == 0 else 1
