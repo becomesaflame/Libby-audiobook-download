@@ -66,6 +66,9 @@ Edit `libby_config.json` and replace every placeholder. `chmod 600` keeps it rea
 | `LIBBY_EDITION_OVERRIDES` | Fallback map of a title key (title and author joined with a vertical bar, or the title alone) to an OverDrive media id. The book's own record in the sync state is used first. |
 | `LIBBY_HOLD_LIMIT` / `LIBBY_LOAN_LIMIT` | Account caps. Default 10. |
 | `LIBBY_RESERVE_HOLDS` / `LIBBY_RESERVE_LOANS` | Slots left unused. Default 1 each. |
+| `LIBBY_LEDGER_FILE` | Path to the finished-book ledger. Empty uses `.libby-downloaded.json` in the output root. |
+| `LIBBY_EXISTING_BOOK_ROOTS` | Extra folders of books you already have. A complete folder there counts as finished. |
+| `LIBBY_HISTORY_CHECK` | Read Libby's Timeline before a new borrow or hold. `true` by default. Set `false` to skip it. |
 
 Download folder precedence:
 
@@ -171,7 +174,7 @@ python libby_download.py --sync
 
 There is no prompt and no confirm flag. For each Want to Read title:
 
-1. Skip it when the state file says it was downloaded, the part files are still in the folder, and the loan was returned.
+1. Skip it when the state file says it was downloaded and the loan was returned. A completed record stays finished even if the files were moved. See [Avoiding re-downloads](#avoiding-re-downloads).
 2. If it is already borrowed, download it (when the files are not already verified) and return the loan.
 3. If it is already on hold and still waiting, leave that hold. Do not place a duplicate, and do not cancel it.
 4. If the hold is ready, or the audiobook is available now, borrow it, download it, and return it.
@@ -188,11 +191,11 @@ Search opens `https://libbyapp.com/search/<library-key>/search/query-<text>/form
 
 ### Automatic mode
 
-`--sync` is automatic. When several audiobook editions match one title and author, a recorded edition or `LIBBY_EDITION_OVERRIDES` still pins one edition. Otherwise the edition policy applies: borrow the first edition that is available now, or else place a hold on every edition that fits in the hold reserve, and cancel the other holds once one is granted. The loan reserve still defers a borrow that would use the free loan slot. Each of these decisions is a log line starting with `[edition]`, with the title and the OverDrive id.
+`--sync` is automatic. When several audiobook editions match one title and author, a recorded edition or `LIBBY_EDITION_OVERRIDES` still pins one edition. Otherwise the edition policy applies: borrow the first edition that is available now, or else place a hold on every edition that fits in the hold reserve, and cancel the other holds once one is granted. The loan reserve still defers a borrow that would use the free loan slot. Each of these decisions is a log line starting with `[edition]`, with the title and the OverDrive id. A book that is already finished is not borrowed or held again. See [Avoiding re-downloads](#avoiding-re-downloads).
 
 ### Interactive mode
 
-`python libby_download.py` with no flags is interactive mode. It lists the audiobooks on your loans and downloads the one you pick. It uses your real screen when one is reachable, and a private screen otherwise. `--display`, `--private-display`, and `--headless` force that choice. It appends to `libby_interactive.log`. It is safe to run while the sync loop is running: a per-book claim under `locks/` makes the loop skip a book interactive mode is handling.
+`python libby_download.py` with no flags is interactive mode. It lists the audiobooks on your loans and downloads the one you pick. It uses your real screen when one is reachable, and a private screen otherwise. `--display`, `--private-display`, and `--headless` force that choice. It appends to `libby_interactive.log`. It is safe to run while the sync loop is running: a per-book claim under `locks/` makes the loop skip a book interactive mode is handling. If the book is already in the state file, the ledger, or a complete folder, it prints a `[ledger]` warning and still downloads.
 
 ### CLI mode
 
@@ -204,7 +207,7 @@ python libby_download.py --title "Title" --author "Author" --pick N
 python libby_download.py --title "Title" --author "Author" --media-id ID
 ```
 
-It uses your real screen when one is reachable, and a private screen otherwise. `--display`, `--private-display`, and `--headless` force that choice. It appends to `libby_cli.log`. It is safe to run while the sync loop is running: a per-book claim under `locks/` makes the loop skip a book CLI mode is handling.
+It uses your real screen when one is reachable, and a private screen otherwise. `--display`, `--private-display`, and `--headless` force that choice. It appends to `libby_cli.log`. It is safe to run while the sync loop is running: a per-book claim under `locks/` makes the loop skip a book CLI mode is handling. If the book is already known, including on Libby's Timeline, it prints a `[ledger]` warning and still downloads.
 
 ### Choosing an edition
 
@@ -220,6 +223,28 @@ State is `libby_sync_state.json` next to the script (gitignored). It is rewritte
 The widget harvest walks several sort orders, then a few random samples, until the public profile count is met or it has made 40 requests. Requests are one second apart. Pass `--limit N` to process only the first N titles.
 
 Diagnostic screenshots go to `./debug`, not the audiobooks folder. Part files land in `{Author}/{Series}/{#}_{Title}/Part_NN.mp3` (or `{Author}/{Title}/` when there is no series). A cover image is saved in the same folder when OverDrive has one.
+
+## Avoiding re-downloads
+
+Automatic mode does not borrow, download, and return the same book twice. Before any new borrow or hold, a book counts as finished when any of these is true, in this order:
+
+1. **State file.** The title is under `completed` in `libby_sync_state.json`. That record stays finished if the files were moved or deleted.
+2. **Ledger.** `.libby-downloaded.json` in the output root lists every book this tool downloaded, including ones from CLI mode and interactive mode. It is merged into the state file at the start of each pass. The path is `--ledger`, then `LIBBY_LEDGER_FILE`, then the output root. A book is recorded only after the download verifies. Entries match on title and author, and on the OverDrive id when one was stored.
+3. **Existing folder.** A complete `Author/[Series/]Title` folder with audio files, in the output root or in any folder named by `LIBBY_EXISTING_BOOK_ROOTS`, counts as done. A gap in the `Part_NN` files does not.
+4. **Libby history.** The Timeline at `libbyapp.com/timeline` is read once per pass. A title borrowed before as an audiobook is not borrowed or held again. The log line starts with `[history]`, and the book is stored under `skipped` with reason `history`. The Timeline has borrows only, no returns and no media ids, and a title match can be wrong, so this is a backstop. If it cannot be read, that pass skips the check. A loan already on the shelf, or a hold that is ready, is not blocked by history. Set `LIBBY_HISTORY_CHECK` to `false` to turn it off.
+5. **Attempts cap.** Each failed download counts. After 3 failures the book is not borrowed again (`skip_attempts`).
+
+Holds and loans that are already on the shelf for a finished book are left in place. They are not cancelled.
+
+To download a book again on purpose:
+
+```bash
+python libby_download.py --forget-book "Title" --author "Author"
+```
+
+That removes it from the ledger and from the state file's completed, skipped, error, attempts, and deferred records, and marks it allowed. The allowed mark also beats an existing folder. The mark is cleared once the book has been downloaded again.
+
+Restart the loop after you update. A pass that was already running does not read the ledger.
 
 ## Optional NAS copy
 
