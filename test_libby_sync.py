@@ -93,16 +93,21 @@ class TestDecide(unittest.TestCase):
             state = self._state(completed={
                 key: {'verified': True, 'returned': False, 'path': folder},
             })
-            action, _key, _payload = decide_sync_action('Dune', 'Frank Herbert', [], [], state)
+            loan = {'title': 'Dune', 'author': 'Frank Herbert'}
+            action, _key, _payload = decide_sync_action('Dune', 'Frank Herbert', [loan], [], state)
             self.assertEqual(action, 'return_only')
+            # nothing on the shelf to return: nothing to do
+            action, _key, _payload = decide_sync_action('Dune', 'Frank Herbert', [], [], state)
+            self.assertEqual(action, 'skip_done')
 
-    def test_files_gone_means_do_the_work_again(self):
+    def test_files_gone_does_not_mean_do_the_work_again(self):
+        # Moving a finished book out of the output folder must never start another download.
         key = book_sync_key('Dune', 'Frank Herbert')
         state = self._state(completed={
             key: {'verified': True, 'returned': True, 'path': '/tmp/missing-libby-book-dir'},
         })
         action, _key, _payload = decide_sync_action('Dune', 'Frank Herbert', [], [], state)
-        self.assertEqual(action, 'place_hold')
+        self.assertEqual(action, 'skip_done')
         self.assertFalse(completed_download_still_present(state['completed'][key]))
 
     def test_existing_loan_downloads(self):

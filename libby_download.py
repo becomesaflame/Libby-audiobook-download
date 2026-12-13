@@ -11,6 +11,7 @@ import argparse
 import requests
 import json # Import the json library for config file handling
 import threading # Import threading for the lock
+import libby_ledger as led
 from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeoutError
 from playwright_stealth import Stealth # Import the stealth library
 
@@ -5426,6 +5427,8 @@ def run(sync=False, audiobooks_root=None, recheck_days=30, limit=None, headless=
                         navigate_to_shelf(page, base_download_dir)
                         continue
                     claim_log(f"interactive mode claimed '{selected_title}'.")
+                    warn_if_known('interactive mode', selected_title, selected_author,
+                                  media_ids=[m for m in menu_ids if m])
 
                     if opened_from_borrow_success:
                         title_metadata = {
@@ -5498,8 +5501,12 @@ def run(sync=False, audiobooks_root=None, recheck_days=30, limit=None, headless=
                     return
     
                 title_display = title_metadata.get('title') or selected_title
-                download_playing_audiobook(
+                parts_downloaded = download_playing_audiobook(
                     page, book_download_dir, title_metadata, selected_title, selected_author,
+                )
+                record_interactive_download(
+                    selected_title, selected_author, book_download_dir, parts_downloaded,
+                    media_ids=[m for m in menu_ids if m],
                 )
                 downloaded_this_session.append(title_display)
                 if menu_claim is not None:
@@ -6012,7 +6019,7 @@ def log_target_for_argv(argv):
     their own log, so neither truncates libby_run.log.
     """
     flags = {a.split('=')[0] for a in argv}
-    if flags & {'--set-edition', '--clear-edition'}:
+    if flags & {'--set-edition', '--clear-edition', '--forget-book'}:
         return None
     if '--title' in flags:
         return CLI_LOG_FILE, 'a'
@@ -6334,6 +6341,8 @@ def run_cli(title, author='', pick=None, media_id=None, list_only=False, audiobo
                 return 2
             chosen_id = str(chosen.get('title_id') or '')
             print(f"Chosen edition: {format_edition_line(editions.index(chosen) + 1, chosen)}")
+            warn_if_known('CLI mode', title, author, page=page, check_history=True,
+                          media_ids=[chosen_id] if chosen_id else [], state_path=state_path)
 
             if not navigate_to_shelf(page):
                 print("Could not open the Libby shelf. Nothing was downloaded.")
@@ -6419,6 +6428,83 @@ def cmd_list_goodreads():
     text, code = _list_shelf(config)
     print(text)
     return code
+
+
+def warn_if_known(mode, title, author='', page=None, check_history=False, media_ids=(), state_path=None):
+    """Warn when a human-driven mode is about to download a book that is already recorded.
+
+    Looks at the state file's completed bucket, the ledger and the book folders;
+    with a page (CLI mode) it also reads Libby's Timeline. It only warns: CLI and
+    interactive mode are driven by a person and go ahead. Automatic mode would
+    skip this book. Returns True when anything was found.
+    """
+    found = []
+    try:
+        import libby_sync
+        state = libby_sync.load_sync_state(state_path or libby_sync.SYNC_STATE_FILE)
+        record = libby_sync._finished_in_state(state, title, author)
+        if record:
+            rec = record.get('record') or {}
+            found.append(f"the state file has it as completed ({rec.get('source') or 'automatic'}"
+                         + (f", {rec['path']}" if rec.get('path') else '') + ")")
+        cfg = config if isinstance(config, dict) else {}
+        root = cfg.get('DOWNLOAD_DIRECTORY') or resolve_audiobooks_root(cfg)[0]
+        ledger = led.load_ledger(led.resolve_ledger_path(root, cfg))
+        hit = led.find_entry(ledger, title, author, media_ids=media_ids)
+        if hit:
+            entry = hit[1]
+            found.append(f"the ledger has it ({entry.get('source') or 'ledger'}"
+                         + (f", {entry['path']}" if entry.get('path') else '') + ")")
+        folder = led.find_folder(led.scan_book_folders(led.existing_book_roots(root, cfg)), title, author)
+        if folder:
+            found.append(f"a book folder already exists at {folder['path']}")
+        if check_history and page is not None and led.history_check_enabled(cfg):
+            entries = libby_sync.fetch_libby_history(page)
+            event = led.find_history(entries, title, author) if entries else None
+            if event:
+                found.append(f"Libby's Timeline shows it was borrowed on {event.get('date') or 'an earlier date'}")
+    except Exception as exc:
+        print(f"[ledger] could not check whether '{title}' was downloaded before: {mask_secrets_in_text(str(exc))}")
+        return False
+    for line in found:
+        print(f"[ledger] Warning: '{title}': {line}.")
+    if found:
+        print(f"[ledger] Continuing because {mode} is driven by you; automatic mode would skip this book. "
+              "If it should be fetched again automatically later, run --forget-book afterwards.")
+    return bool(found)
+
+
+def record_interactive_download(title, author, book_dir, parts, media_ids=()):
+    """Ledger entry for a book downloaded from the interactive menu (no state record, the loan stays open)."""
+    try:
+        from libby_sync import verify_book_parts
+        ok, _detail = verify_book_parts(book_dir)
+        reached_end = bool((last_download_status or {}).get('reached_end'))
+        if not (ok and reached_end):
+            print("[ledger] not recording this download: its parts did not verify to the last chapter.")
+            return None
+        cfg = config if isinstance(config, dict) else {}
+        root = cfg.get('DOWNLOAD_DIRECTORY') or resolve_audiobooks_root(cfg)[0]
+        key = led.record_book(led.resolve_ledger_path(root, cfg), title, author, led.SOURCE_INTERACTIVE,
+                              media_ids=media_ids, book_path=book_dir, parts=parts or 0)
+        print(f"[ledger] recorded '{title}' in the ledger.")
+        return key
+    except Exception as exc:
+        print(f"[ledger] could not record '{title}': {mask_secrets_in_text(str(exc))}")
+        return None
+
+
+def cmd_forget(args):
+    """--forget-book: let automatic mode fetch a book again (clears the ledger, state record and history skip)."""
+    from libby_sync import book_sync_key, forget_book_everywhere
+    cfg = _read_config_file_quiet() or {}
+    root = resolve_audiobooks_root(cfg, cli_override=args.audiobooks_root)[0]
+    ledger_path = led.resolve_ledger_path(root, cfg)
+    key, cleared = forget_book_everywhere(args.forget_book, args.author, ledger_path=ledger_path)
+    print(f"Forgot {args.forget_book!r} ({key}). Cleared: {', '.join(cleared) or 'nothing was recorded'}.")
+    print("Automatic mode may borrow and download it again, even though a copy, a folder or a Libby Timeline "
+          "entry exists. Nothing was deleted from disk or from Libby.")
+    return 0
 
 
 def cmd_edition(args):
@@ -6553,7 +6639,32 @@ def main(argv=None):
         default='',
         help='Optional note stored with --set-edition (for example the narrator).',
     )
+    parser.add_argument(
+        '--forget-book',
+        metavar='TITLE',
+        default=None,
+        help=(
+            'Let automatic mode borrow and download TITLE again: clears its ledger entry, completed record, '
+            'history skip and failed-download count (use --author as with --set-edition). Deletes no files.'
+        ),
+    )
+    parser.add_argument(
+        '--ledger',
+        metavar='PATH',
+        default=None,
+        help=(
+            'Ledger file of finished books (default: .libby-downloaded.json in the audiobooks root; '
+            'also LIBBY_LEDGER_FILE).'
+        ),
+    )
     args = parser.parse_args(argv)
+    led.set_cli_override(args.ledger)
+    if args.forget_book is not None:
+        if args.sync or args.list_goodreads or args.title is not None or args.set_edition is not None \
+                or args.clear_edition is not None:
+            print('--forget-book cannot be combined with --sync, --list-goodreads, --title, or the edition commands.')
+            return 2
+        return cmd_forget(args)
     screen_flags = bool(args.display or args.private_display or args.headless)
     if screen_flags and (args.sync or args.list_goodreads):
         print('--display, --private-display, and --headless are for the hands-on modes '

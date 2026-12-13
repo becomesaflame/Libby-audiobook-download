@@ -214,6 +214,32 @@ Without an author to check, several matches are still treated as ambiguous and s
 
 The cancel-hold controls (`cancel_audiobook_hold`) are marked `LIVE TEST` in `libby_download.py`, like the return controls: they follow Libby's hold tile, Manage Hold menu, and Cancel Hold confirm patterns and are covered by unit tests with fakes.
 
+**Finished books are never fetched again.** Before any borrow or hold, automatic mode asks whether the book is already done, and skips it (counted as skip_done) when any of these says yes: the state file's completed bucket (final, even if the files were moved or deleted), the ledger, or a complete book folder already in the output root. Otherwise, before a new borrow or hold, it checks the download attempts cap and Libby's Timeline. See *Avoiding re-downloads*.
+
+## Avoiding re-downloads
+
+Automatic mode must never go round the borrow, download, return loop twice for a book. A book counts as finished when any one of these is true, checked in this order before any borrow or hold:
+
+1. **State file.** The title is in libby_sync_state.json under completed. This no longer depends on the files still being at the output path: moving a finished book elsewhere, or deleting it, leaves it finished.
+2. **Ledger.** A durable list of every book this tool (or you, in CLI and interactive mode) downloaded, kept next to the books as .libby-downloaded.json in the output root. It is merged into the state file at the start of each pass, so a fresh state file or a clean working directory still knows what was done. The path is set by --ledger, then LIBBY_LEDGER_FILE (environment or config), then the output root. Entries match on title and author (article-insensitive, subtitle-tolerant), and on the OverDrive media id when one is recorded. The ledger is written atomically under a lock, and a book is recorded only after it is downloaded and verified (or, for backfilled entries, found elsewhere: sources pushed-books and nephila-existing).
+3. **Existing folder.** A complete Author/[Series/]Title folder with audio files in the output root, or in any folder named by LIBBY_EXISTING_BOOK_ROOTS (a list in config or a colon separated environment variable), counts as done. A folder with a gap in its Part_NN files is treated as incomplete, not as done.
+4. **Libby history.** libbyapp.com/timeline lists everything borrowed on the card. It is read once per pass (read only), and a book that was borrowed as an audiobook before is not borrowed or held again: the log says [history] skipping, and the book is recorded under skipped (reason history) so you can see it. Limits: the Timeline lists borrows only (no returns, no media ids), it loads lazily, and it is matched on title and author, so it is a safety net, not the main record. If it cannot be read the check is skipped for that pass, never guessed. It does not stop a loan already on the shelf or a hold that is ready, and a book whose earlier download of ours failed is retried while its attempts are below the cap. Turn it off with LIBBY_HISTORY_CHECK=0.
+5. **Attempts cap.** Each failed download counts. After 3 failed attempts (MAX_DOWNLOAD_ATTEMPTS) the book stops being borrowed and is reported as skip_attempts, so a book that keeps failing cannot cycle borrow, expire and borrow again forever.
+
+Holds and loans that already exist on a book found finished are left alone and reported, not cancelled.
+
+**To fetch a book again on purpose:**
+
+```
+python libby_download.py --forget-book "Title" --author "Author"
+```
+
+removes the book from the ledger and the state file's completed, skipped, error, attempts and deferred buckets and marks it allowed, which overrides all four signals above until it has been downloaded again. The allowed mark also beats an existing book folder, so the folder does not have to be moved away. The mark is cleared once the book has been downloaded again.
+
+**CLI and interactive mode** are driven by a person, so they download anyway, but they print a [ledger] Warning first when the book is in the state file, the ledger, a book folder or (CLI mode) Libby's Timeline. Books they download are written to the ledger.
+
+**Old versions:** a running pass loaded before this change still needs verified plus local files to treat a book as done, and does not read the ledger. Restart the loop after updating.
+
 ## Choosing an edition
 
 When more than one audiobook edition matches a Goodreads title, automatic mode applies the edition policy above and records the edition it ended up with. To pin an edition yourself, give its **OverDrive media id** (the number in the title's Libby/OverDrive URL, or from `--title ... --list-only`). A pinned edition skips the policy.
