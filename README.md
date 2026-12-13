@@ -4,7 +4,9 @@
 
 This downloads audiobooks from a Libby account (libbyapp.com). It signs in with a library card, reads a public Goodreads "Want to Read" shelf, and for each title either borrows the audiobook, places a hold, or waits and checks again later. Borrowed audiobooks are saved as `Part_NN.mp3` files in a Libation-style folder, then the loan is returned.
 
-The browser is a visible Chrome window driven by Playwright with stealth settings, so the site sees an automated session. Check your library's rules and the OverDrive / Libby terms before you run it. This is for personal use of your own card.
+The browser is a visible Chrome window driven by Playwright with stealth settings, so the site sees an automated session.
+
+> **Use your own card, and keep the files to yourself.** Automating Libby may conflict with the OverDrive and Libby terms, and it can get a card's web access limited. Use only your own card. Downloads are for your own personal listening. Do not share, upload, or redistribute them. This project is not affiliated with or endorsed by Libby, OverDrive, or any library.
 
 Two ways to keep it running after the first pass: a managed host with no systemd calls `scripts/libby-start.sh --ensure` from an hourly scheduler, and a Linux server you control runs the same loop under the systemd unit in `deploy/systemd/`. Both are described below. Cloning the repo is enough for either one; nothing in the scripts is tied to a particular machine, display, or network share.
 
@@ -19,13 +21,33 @@ An empty shelf is a normal shelf, not an error. The library card is logged as it
 * `rsync` and `ssh` only if you turn on the optional copy hook
 * A public Goodreads profile and a public shelf. Private shelves are not supported. The official Goodreads API has been closed to new keys since December 2020, and the old shelf RSS feed returns 404.
 
+## Get the code
+
+```bash
+git clone https://github.com/becomesaflame/Libby-audiobook-download.git && cd Libby-audiobook-download
+```
+
+The rest of these steps assume you are in that directory.
+
+## Install
+
+```bash
+python3 -m venv .venv
+. .venv/bin/activate
+pip install -r requirements.txt
+python -m playwright install --with-deps chromium
+```
+
+`--with-deps` installs the system libraries Chromium needs. On Debian and Ubuntu it uses apt and may ask for sudo. If those libraries are already installed, `python -m playwright install chromium` is enough.
+
 ## Configuration
 
 ```bash
 cp libby_config.example.json libby_config.json
+chmod 600 libby_config.json
 ```
 
-Edit `libby_config.json` and replace every placeholder. The file is gitignored. Do not commit it.
+Edit `libby_config.json` and replace every placeholder. `chmod 600` keeps it readable only by your user, because the file holds your card number and PIN. The file is gitignored. Do not commit it.
 
 | Key | Meaning |
 | --- | --- |
@@ -56,7 +78,26 @@ Download folder precedence:
 
 A command-line or environment override is not written back over a saved `DOWNLOAD_DIRECTORY`.
 
-Script settings (display, virtualenv, sleeps, the copy hook) live in the environment or in `scripts/libby-sync.env`. Copy `scripts/libby-sync.env.example` and uncomment what you need. That file is gitignored.
+Script settings (display, virtualenv, sleeps, the copy hook) live in the environment or in `scripts/libby-sync.env`. Copy `scripts/libby-sync.env.example` and uncomment what you need. That file is gitignored. If it names a push host, lock it the same way the config is locked:
+
+```bash
+chmod 600 scripts/libby-sync.env
+```
+
+## First run
+
+With the virtualenv activated:
+
+```bash
+python libby_download.py --list-goodreads
+python libby_download.py --sync --limit 3
+```
+
+`--list-goodreads` only reads the public shelf. Exit `0` means the profile count was met, `2` means config is missing or unreadable, `3` means Goodreads could not be read, `4` means the harvest was short of the profile count.
+
+`--sync --limit 3` is the first live pass: three Want to Read titles, then stop. When that looks right, start the loop with `--ensure` or the systemd unit and drop the limit.
+
+An interactive `python libby_download.py` (no flags) still signs in and asks which shelf audiobook to download. That path can also prompt for the card, PIN, library, and card-usage choice and save them.
 
 ## Quick start on a managed bot environment
 
@@ -74,7 +115,7 @@ The script starts Xvfb on `LIBBY_DISPLAY` (default `:99`). Logs from this mode g
 
 ## Self-hosted on your own Linux server
 
-Install `xvfb` and Python, clone the repo, and create `libby_config.json` as above. Copy the unit and replace `YOUR_USER` and every `/path/to/Libby-audiobook-download`:
+Install the `xvfb` package. The clone, virtualenv, and `libby_config.json` are the steps above. Copy the unit and replace `YOUR_USER` and every `/path/to/Libby-audiobook-download`:
 
 ```bash
 sudo cp deploy/systemd/libby-downloader.service /etc/systemd/system/libby-downloader.service
@@ -88,20 +129,39 @@ journalctl -u libby-downloader.service -f
 
 The unit waits for `network-online.target`, restarts on failure, and reads `scripts/libby-sync.env` when that file exists (`EnvironmentFile=-...`). It does not start a desktop session. `libby-start.sh` launches Xvfb on `LIBBY_DISPLAY`. Do not point `DISPLAY` at a session the machine parks when it is idle.
 
-## First run
+## Updating
 
-From the repo, with the virtualenv installed (`python3 -m venv .venv && . .venv/bin/activate && pip install -r requirements.txt && python -m playwright install chromium`):
+From the repo, with the same virtualenv:
 
 ```bash
-python libby_download.py --list-goodreads
-python libby_download.py --sync --limit 3
+git pull
+. .venv/bin/activate
+pip install -r requirements.txt
 ```
 
-`--list-goodreads` only reads the public shelf. Exit `0` means the profile count was met, `2` means config is missing or unreadable, `3` means Goodreads could not be read, `4` means the harvest was short of the profile count.
+If the Playwright version in `requirements.txt` changed, install Chromium again:
 
-`--sync --limit 3` is the first live pass: three Want to Read titles, then stop. When that looks right, start the loop with `--ensure` or the systemd unit and drop the limit.
+```bash
+python -m playwright install --with-deps chromium
+```
 
-An interactive `python libby_download.py` (no flags) still signs in and asks which shelf audiobook to download. That path can also prompt for the card, PIN, library, and card-usage choice and save them.
+Then restart the loop.
+
+On systemd:
+
+```bash
+sudo systemctl restart libby-downloader.service
+```
+
+The `--ensure` setup has no stop flag. `--foreground` writes its pid to `libby-start.pid` (`$LIBBY_HOME/libby-start.pid`; `LIBBY_HOME` defaults to the repo) and deletes that file when it exits. Stop the loop with:
+
+```bash
+kill "$(cat libby-start.pid)"
+```
+
+The next hourly `scripts/libby-start.sh --ensure` starts a new loop. To start one immediately, run `--ensure` after that pid file is gone.
+
+`libby_config.json`, `libby_sync_state.json`, and `scripts/libby-sync.env` are gitignored, so a pull leaves them in place.
 
 ## How sync behaves
 
