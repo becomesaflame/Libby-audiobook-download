@@ -90,6 +90,11 @@ def browser_launch_help(channel, error_text=''):
                 "--private-display.")
     if "executable doesn't exist" in text or 'is not found' in text or 'distribution' in text \
             or 'not installed' in text or 'no such file' in text:
+        if channel and channel != 'chrome':
+            return (f"The browser channel '{channel}' is not installed. Install it with: "
+                    f"python -m playwright install --with-deps {channel}\n"
+                    "Or use Google Chrome (BROWSER_CHANNEL chrome) or Playwright's Chromium "
+                    "(BROWSER_CHANNEL chromium; python -m playwright install --with-deps chromium).")
         if channel:
             return (f"The browser '{channel}' is not installed. Install Google Chrome, then run again:\n"
                     "  python -m playwright install --with-deps chrome\n"

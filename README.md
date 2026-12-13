@@ -311,7 +311,7 @@ LIBBY_PUSH_DEST=/mnt/nas/audiobooks
 * **`Xvfb is not installed`.** Install the `xvfb` package, or set `LIBBY_XVFB=0` and `DISPLAY` to a display you control.
 * **`--sync` exits 2 about the library key.** Set `LIBBY_LIBRARY_KEY` to the slug in your Libby library URL.
 * **The browser does not start.** The log says which browser was chosen and prints the install command for it. Install Google Chrome (see "Which browser"), run `python -m playwright install --with-deps chromium`, or set `BROWSER_CHANNEL`.
-* **`--sync` from SSH or cron says no display.** It starts a private Xvfb on `:67` or higher by itself; if that fails, install `xvfb` or set `DISPLAY` to a display you control.
+* **`--sync` from SSH or cron says no display.** It starts a private Xvfb on `:67` or higher by itself (`LIBBY_PRIVATE_DISPLAY_START` raises that first number, e.g. `70`; `:66` is never used); if that fails, install `xvfb` or set `DISPLAY` to a display you control.
 * **A pass was killed and a book is "claimed".** `scripts/libby-start.sh --stop` releases claims. Anything older than 24 hours is treated as stale anyway.
 * **Every title fails at search.** The search URL must contain the library key. A spinner or a missing results list is a retry, not "not owned."
 * **Goodreads exits 3 or 4.** The shelf and the profile have to be public. Run `--list-goodreads` again; a short harvest is safe to repeat.

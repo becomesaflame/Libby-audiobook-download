@@ -370,6 +370,11 @@ class TestBrowserChoice(unittest.TestCase):
         self.assertIn('google-chrome-stable_current_amd64.deb', out.text)
         self.assertIn('BROWSER_CHANNEL', out.text)
 
+    def test_other_channels_get_their_own_install_command(self):
+        text = ld.browser_launch_help('msedge', "Chromium distribution 'msedge' is not found")
+        self.assertIn('playwright install --with-deps msedge', text)
+        self.assertNotIn('google-chrome-stable', text)
+
     def test_missing_bundled_chromium_and_missing_screen_messages(self):
         self.assertIn('playwright install --with-deps chromium',
                       ld.browser_launch_help(None, "Executable doesn't exist at /x/chrome"))
