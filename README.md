@@ -2,15 +2,15 @@
 
 ## What it does
 
-This downloads audiobooks from a Libby account (libbyapp.com). It signs in with a library card, reads a public Goodreads "Want to Read" shelf, and for each title either borrows the audiobook, places a hold, or waits and checks again later. Borrowed audiobooks are saved as `Part_NN.mp3` files in a Libation-style folder, then the loan is returned.
+This downloads audiobooks from a Libby account (libbyapp.com). It signs in with a library card, reads a public Goodreads "Want to Read" shelf, and for each title either borrows the audiobook, places a hold, or waits and checks again later. Borrowed audiobooks are saved as `Part_NN.mp3` files in a folder for that book, then the loan is returned.
 
 The browser is a visible (headed) Chrome or Chromium window driven by Playwright with stealth settings, so the site sees an automated session. On a server it opens on a virtual display (Xvfb), so nothing appears on your screen.
 
 > **Use your own card, and keep the files to yourself.** Automating Libby may conflict with the OverDrive and Libby terms, and it can get a card's web access limited. Use only your own card. Downloads are for your own personal listening. Do not share, upload, or redistribute them. This project is not affiliated with or endorsed by Libby, OverDrive, or any library.
 
-Two ways to keep it running after the first pass: a managed host with no systemd calls `scripts/libby-start.sh --ensure` from an hourly scheduler, and a Linux server you control runs the same loop under the systemd unit in `deploy/systemd/`. Both are described below. Cloning the repo is enough for either one; nothing in the scripts is tied to a particular machine, display, or network share.
+There are two ways to keep it running after the first pass, and you only need one. If you have a managed host with no systemd, an hourly scheduler can call `scripts/libby-start.sh --ensure`. If you have a Linux server you control, the systemd unit in `deploy/systemd/` can run the same loop. Both are described below. Cloning the repo is enough for either one; nothing in the scripts is tied to a particular machine, display, or network share.
 
-An empty shelf is a normal shelf, not an error. The library card is logged as its last four digits. The PIN line is `PIN: set`.
+An empty shelf is a normal shelf, not an error. The log never shows your full card number or your PIN: the card appears only as its last four digits, and the PIN is reported only as `PIN: set` so you can see it was found without it being written to the log.
 
 ## Requirements
 
@@ -68,14 +68,14 @@ Edit `libby_config.json` and replace every placeholder. `chmod 600` keeps it rea
 | Key | Meaning |
 | --- | --- |
 | `LIBRARY_CARD_NUMBER` | Your card number. Logs show the last 4 digits only. |
-| `LIBBY_PASSWORD` | Your PIN. The log line is `PIN: set`. |
+| `LIBBY_PASSWORD` | Your PIN. It is never written to the log; the log only says `PIN: set` when one is configured. |
 | `LIBRARY` | The library name Libby shows. |
 | `LIBBY_LIBRARY_KEY` | The slug in `https://libbyapp.com/library/<key>`. Optional. When it is omitted, `--sync` reads it from the signed-in Libby page, then from `libby_sync_state.json`, then looks the library up on OverDrive by the `LIBRARY` name. If none of those yield a key, `--sync` stops (exit 2) and asks you to set this. A search URL is never built without a key. |
 | `BROWSER_CHANNEL` | `auto` (default), `chrome`, `chromium`, or another Playwright channel. See "Which browser". The environment variable `LIBBY_BROWSER_CHANNEL` overrides it. |
 | `LIBRARY_SEARCH_RESULT_INDEX` | Which search hit to use when a run asks. `0` is the first. |
 | `LIBRARY_CARD_USAGE_OPTION_INDEX` | Which "Where do you use your library card?" choice to click. `0` is the first. An interactive run can record this for you. |
 | `DOWNLOAD_DIRECTORY` | Fallback download folder. |
-| `AUDIOBOOKS_ROOT` | Folder for Libation-style downloads. Example: `/mnt/nas/audiobooks`. |
+| `AUDIOBOOKS_ROOT` | Folder where downloaded audiobooks are saved. Example: `/mnt/nas/audiobooks`. |
 | `GOODREADS_USER_ID` | The number in `https://www.goodreads.com/user/show/<id>`. A profile URL is also accepted. |
 | `GOODREADS_SHELF` | Shelf name. Default `to-read`. |
 | `GOODREADS_METHOD` | `widget` (the method that works) or `rss` (retired; a live fetch reports the 404). |

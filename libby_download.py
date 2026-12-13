@@ -6749,7 +6749,7 @@ def main(argv=None):
         '--audiobooks-root',
         default=None,
         help=(
-            'Folder for Libation-style audiobook downloads. Overrides '
+            'Folder where downloaded audiobooks are saved. Overrides '
             'LIBBY_AUDIOBOOKS_ROOT, LIBBY_DOWNLOAD_DIRECTORY, AUDIOBOOKS_ROOT, '
             'and DOWNLOAD_DIRECTORY for this run. Unset keeps the configured '
             'directory, or ./Libby_Audiobook_Downloads when that is unset too.'
