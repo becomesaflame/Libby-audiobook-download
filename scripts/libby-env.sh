@@ -16,7 +16,8 @@ fi
 
 : "${LIBBY_HOME:=$REPO}"
 : "${LIBBY_VENV:=$LIBBY_HOME/.venv}"
-: "${PLAYWRIGHT_BROWSERS_PATH:=$LIBBY_HOME/.playwright}"
+# PLAYWRIGHT_BROWSERS_PATH is left alone unless you set it, so Playwright uses its default cache
+# (~/.cache/ms-playwright) and the browser the README install step downloaded is reused.
 : "${LIBBY_LOG_DIR:=$LIBBY_HOME/logs}"
 : "${LIBBY_HEARTBEAT:=$LIBBY_LOG_DIR/pass.heartbeat}"
 : "${LIBBY_DISPLAY:=:99}"
@@ -33,7 +34,8 @@ fi
 : "${LIBBY_PUSH_MARK:=$LIBBY_HOME/pushed_books.txt}"
 PYTHON=${LIBBY_PYTHON:-$LIBBY_VENV/bin/python}
 
-export LIBBY_REPO LIBBY_HOME LIBBY_VENV PLAYWRIGHT_BROWSERS_PATH
+export LIBBY_REPO LIBBY_HOME LIBBY_VENV
+if [[ -n "${PLAYWRIGHT_BROWSERS_PATH:-}" ]]; then export PLAYWRIGHT_BROWSERS_PATH; fi
 export LIBBY_LOG_DIR LIBBY_HEARTBEAT LIBBY_DISPLAY LIBBY_XVFB
 export LIBBY_STALL_SECONDS LIBBY_CONFIG LIBBY_STATE LIBBY_PUSH_MARK
 export PYTHON

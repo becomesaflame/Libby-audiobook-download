@@ -2,22 +2,22 @@
 
 ## What it does
 
-This downloads audiobooks from a Libby account (libbyapp.com). It signs in with a library card, reads a public Goodreads "Want to Read" shelf, and for each title either borrows the audiobook, places a hold, or waits and checks again later. Borrowed audiobooks are saved as `Part_NN.mp3` files in a Libation-style folder, then the loan is returned.
+This downloads audiobooks from a Libby account (libbyapp.com). It signs in with a library card, reads a public Goodreads "Want to Read" shelf, and for each title either borrows the audiobook, places a hold, or waits and checks again later. Borrowed audiobooks are saved as `Part_NN.mp3` files in a folder for that book, then the loan is returned.
 
-The browser is a visible Chrome window driven by Playwright with stealth settings, so the site sees an automated session.
+The browser is a visible (headed) Chrome or Chromium window driven by Playwright with stealth settings, so the site sees an automated session. On a server it opens on a virtual display (Xvfb), so nothing appears on your screen.
 
 > **Use your own card, and keep the files to yourself.** Automating Libby may conflict with the OverDrive and Libby terms, and it can get a card's web access limited. Use only your own card. Downloads are for your own personal listening. Do not share, upload, or redistribute them. This project is not affiliated with or endorsed by Libby, OverDrive, or any library.
 
-Two ways to keep it running after the first pass: a managed host with no systemd calls `scripts/libby-start.sh --ensure` from an hourly scheduler, and a Linux server you control runs the same loop under the systemd unit in `deploy/systemd/`. Both are described below. Cloning the repo is enough for either one; nothing in the scripts is tied to a particular machine, display, or network share.
+There are two ways to keep it running after the first pass, and you only need one. If you have a managed host with no systemd, an hourly scheduler can call `scripts/libby-start.sh --ensure`. If you have a Linux server you control, the systemd unit in `deploy/systemd/` can run the same loop. Both are described below. Cloning the repo is enough for either one; nothing in the scripts is tied to a particular machine, display, or network share.
 
-An empty shelf is a normal shelf, not an error. The library card is logged as its last four digits. The PIN line is `PIN: set`.
+An empty shelf is a normal shelf, not an error. The log never shows your full card number or your PIN: the card appears only as its last four digits, and the PIN is reported only as `PIN: set` so you can see it was found without it being written to the log.
 
 ## Requirements
 
-* Linux, Python 3.8+, and `python3-venv`
+* Linux, **Python 3.10 or newer** (the pinned Playwright, requests and urllib3 need it; the script exits with a clear message on an older Python), and `python3-venv`. Debian 12 and Ubuntu 22.04 and later ship 3.10+.
 * The packages in `requirements.txt` (`playwright==1.66.0`, `requests==2.34.2`, `playwright-stealth==2.0.3`)
-* Playwright's Chromium build
-* `xvfb`, unless you already have a display and set `LIBBY_XVFB=0`
+* A browser: **Google Chrome** (recommended) or Playwright's own Chromium. The install step below gets Playwright's Chromium; Chrome is optional. See "Which browser" below.
+* `xvfb` (`sudo apt install xvfb` on Debian and Ubuntu), unless you already have a display and set `LIBBY_XVFB=0`
 * `rsync` and `ssh` only if you turn on the optional copy hook
 * A public Goodreads profile and a public shelf. Private shelves are not supported. The official Goodreads API has been closed to new keys since December 2020, and the old shelf RSS feed returns 404.
 
@@ -38,7 +38,23 @@ pip install -r requirements.txt
 python -m playwright install --with-deps chromium
 ```
 
-`--with-deps` installs the system libraries Chromium needs. On Debian and Ubuntu it uses apt and may ask for sudo. If those libraries are already installed, `python -m playwright install chromium` is enough.
+`--with-deps` installs the system libraries Chromium needs. On Debian and Ubuntu it uses apt and may ask for sudo. If those libraries are already installed, `python -m playwright install chromium` is enough. The browser goes into Playwright's normal cache (`~/.cache/ms-playwright`), and the scripts use that same cache. Nothing is downloaded a second time unless you set `PLAYWRIGHT_BROWSERS_PATH` yourself.
+
+### Which browser
+
+By default (`BROWSER_CHANNEL` is `auto`) the downloader uses **Google Chrome when it is installed and Playwright's bundled Chromium when it is not**. The first line of each log says which one it picked. Pick one yourself with `BROWSER_CHANNEL` in `libby_config.json` or `LIBBY_BROWSER_CHANNEL` in the environment: `auto`, `chrome`, `chromium`, or another Playwright channel such as `msedge`.
+
+Chrome is the browser this project was developed and run against, and it is the safer choice for playback: the downloader plays each audiobook in the page and captures the parts, which depends on the audio and video codecs the browser ships. Playwright's Chromium decodes the codecs Libby uses on current builds, so `chromium` is a supported fallback, but the long-term live runs have all been on Chrome. To install Chrome:
+
+```bash
+# Debian / Ubuntu, any user with sudo (installs the .deb and its dependencies)
+python -m playwright install --with-deps chrome
+# or by hand
+wget https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb
+sudo apt install ./google-chrome-stable_current_amd64.deb
+```
+
+If the chosen browser is missing, the run prints this same advice and how to switch (`BROWSER_CHANNEL`) instead of a raw Playwright error.
 
 ## Configuration
 
@@ -52,13 +68,14 @@ Edit `libby_config.json` and replace every placeholder. `chmod 600` keeps it rea
 | Key | Meaning |
 | --- | --- |
 | `LIBRARY_CARD_NUMBER` | Your card number. Logs show the last 4 digits only. |
-| `LIBBY_PASSWORD` | Your PIN. The log line is `PIN: set`. |
+| `LIBBY_PASSWORD` | Your PIN. It is never written to the log; the log only says `PIN: set` when one is configured. |
 | `LIBRARY` | The library name Libby shows. |
-| `LIBBY_LIBRARY_KEY` | The slug in `https://libbyapp.com/library/<key>`. Optional. When it is omitted, `--sync` reads the signed-in page, then `libby_sync_state.json`, then OverDrive. If none of those yield a key, `--sync` stops once. A search URL is never built without a key. |
+| `LIBBY_LIBRARY_KEY` | The slug in `https://libbyapp.com/library/<key>`. Optional. When it is omitted, `--sync` reads it from the signed-in Libby page, then from `libby_sync_state.json`, then looks the library up on OverDrive by the `LIBRARY` name. If none of those yield a key, `--sync` stops (exit 2) and asks you to set this. A search URL is never built without a key. |
+| `BROWSER_CHANNEL` | `auto` (default), `chrome`, `chromium`, or another Playwright channel. See "Which browser". The environment variable `LIBBY_BROWSER_CHANNEL` overrides it. |
 | `LIBRARY_SEARCH_RESULT_INDEX` | Which search hit to use when a run asks. `0` is the first. |
 | `LIBRARY_CARD_USAGE_OPTION_INDEX` | Which "Where do you use your library card?" choice to click. `0` is the first. An interactive run can record this for you. |
 | `DOWNLOAD_DIRECTORY` | Fallback download folder. |
-| `AUDIOBOOKS_ROOT` | Folder for Libation-style downloads. Example: `/mnt/nas/audiobooks`. |
+| `AUDIOBOOKS_ROOT` | Folder where downloaded audiobooks are saved. Example: `/mnt/nas/audiobooks`. |
 | `GOODREADS_USER_ID` | The number in `https://www.goodreads.com/user/show/<id>`. A profile URL is also accepted. |
 | `GOODREADS_SHELF` | Shelf name. Default `to-read`. |
 | `GOODREADS_METHOD` | `widget` (the method that works) or `rss` (retired; a live fetch reports the 404). |
@@ -81,7 +98,15 @@ Download folder precedence:
 
 A command-line or environment override is not written back over a saved `DOWNLOAD_DIRECTORY`.
 
-Script settings (display, virtualenv, sleeps, the copy hook) live in the environment or in `scripts/libby-sync.env`. Copy `scripts/libby-sync.env.example` and uncomment what you need. That file is gitignored. If it names a push host, lock it the same way the config is locked:
+Script settings (display, virtualenv, sleeps, the copy hook) live in the environment or in `scripts/libby-sync.env`. The three that decide where things go:
+
+| Variable | Default |
+| --- | --- |
+| `LIBBY_HOME` | The repository directory. Logs (`logs/`), `libby-start.pid`, `xvfb.pid` and `pushed_books.txt` live here, so the user running the loop must be able to write to it. |
+| `LIBBY_VENV` | `$LIBBY_HOME/.venv`, which is the `.venv` the Install step made. `scripts/ensure_env.sh` creates it when it is missing and installs the requirements, but **never deletes an existing one**: a broken virtualenv is reported and left for you to fix. `LIBBY_PYTHON` overrides the interpreter. `LIBBY_SKIP_ENSURE_ENV=1` skips the check. |
+| `PLAYWRIGHT_BROWSERS_PATH` | Unset, so Playwright's default cache (`~/.cache/ms-playwright`) is used. |
+
+The rest are explained inside the example file. Copy `scripts/libby-sync.env.example` and uncomment what you need. That file is gitignored. If it names a push host, lock it the same way the config is locked:
 
 ```bash
 chmod 600 scripts/libby-sync.env
@@ -93,14 +118,24 @@ With the virtualenv activated:
 
 ```bash
 python libby_download.py --list-goodreads
-python libby_download.py --sync --limit 3
+python libby_download.py --sync --dry-run --limit 3
 ```
 
 `--list-goodreads` only reads the public shelf. Exit `0` means the profile count was met, `2` means config is missing or unreadable, `3` means Goodreads could not be read, `4` means the harvest was short of the profile count.
 
-`--sync --limit 3` is the first live pass: three Want to Read titles, then stop. When that looks right, start the loop with `--ensure` or the systemd unit and drop the limit.
+`--sync --dry-run --limit 3` signs in to Libby and walks the first three Want to Read titles **without changing anything**: it does not borrow, place holds, cancel, return or download, and it writes no state, ledger or book files. For every title it logs what a real pass would do (borrow, place holds on which editions, wait, skip as already finished or in your history, not carried, deferred because a loan or hold slot is reserved) and which edition it would pick. The log is `libby_dry_run.log`. It needs a display like a real pass: if `DISPLAY` is not set (an SSH session, say) it starts its own private Xvfb, so it works over plain SSH once `xvfb` is installed.
 
-An interactive `python libby_download.py` (no flags) still signs in and asks which shelf audiobook to download. That path can also prompt for the card, PIN, library, and card-usage choice and save them.
+> **A real `--sync` borrows audiobooks and places holds on your Libby account** (up to your hold and loan limits, minus the reserved slots), downloads them, and returns the loans. Read the dry-run log first. `--limit` must be 1 or more; `--limit 0` is an error, not "unlimited".
+
+When the dry run looks right, run the first live pass:
+
+```bash
+python libby_download.py --sync --limit 3
+```
+
+Three Want to Read titles, then stop. When that looks right, start the loop with `--ensure` or the systemd unit and drop the limit.
+
+An interactive `python libby_download.py` (no flags) still signs in and asks which shelf audiobook to download. That path can also prompt for the card, PIN, library, and card-usage choice and save them. Interactive and `--title` runs log to `libby_interactive.log` and `libby_cli.log`; `--sync` logs to `libby_run.log`; all `*.log` files are gitignored.
 
 ## Quick start on a managed bot environment
 
@@ -114,7 +149,7 @@ The hourly job only needs to start the loop if it is not already running:
 
 `--ensure` takes a lock, checks the pid file, and does nothing if the loop is already up. The loop itself sleeps between passes (`LIBBY_SLEEP_OK`, default 6 hours, or `LIBBY_SLEEP_FAIL`, default 10 minutes, after a failed pass). The hourly call is what brings it back after a reboot.
 
-The script starts Xvfb on `LIBBY_DISPLAY` (default `:99`). Logs from this mode go to `$LIBBY_HOME/logs/libby-start.log`. `LIBBY_HOME` defaults to the repo directory.
+The script starts Xvfb on `LIBBY_DISPLAY` (default `:99`) and stops it again when the loop stops. Logs from this mode go to `$LIBBY_HOME/logs/libby-start.log`. `LIBBY_HOME` defaults to the repo directory.
 
 ## Self-hosted on your own Linux server
 
@@ -128,9 +163,11 @@ sudo systemctl enable --now libby-downloader.service
 journalctl -u libby-downloader.service -f
 ```
 
-`ExecStart` is `scripts/libby-start.sh --foreground`. That runs the loop in the foreground and writes to stdout, which systemd sends to the journal. The stall watchdog watches a heartbeat file the pass touches on every write, so it still notices a hung pass when stdout is the journal rather than a file.
+The unit's `User` must be an account that can read **and write** the repository directory (or `LIBBY_HOME`), and the virtualenv, Playwright's browser cache and Chrome (if you use it) must be installed for that user.
 
-The unit waits for `network-online.target`, restarts on failure, and reads `scripts/libby-sync.env` when that file exists (`EnvironmentFile=-...`). It does not start a desktop session. `libby-start.sh` launches Xvfb on `LIBBY_DISPLAY`. Do not point `DISPLAY` at a session the machine parks when it is idle.
+`ExecStart` is `scripts/libby-start.sh --foreground` and `ExecStop` is `scripts/libby-start.sh --stop`, so stopping the service also stops the pass, its browser and the Xvfb and releases the book claims. That runs the loop in the foreground and writes to stdout, which systemd sends to the journal. The stall watchdog watches a heartbeat file the pass touches on every write, so it still notices a hung pass when stdout is the journal rather than a file.
+
+The unit sends stdout and stderr to the journal (systemd's default), waits for `network-online.target`, restarts on failure, and reads `scripts/libby-sync.env` when that file exists (`EnvironmentFile=-...`). It does not start a desktop session. `libby-start.sh` launches Xvfb on `LIBBY_DISPLAY`. Do not point `DISPLAY` at a session the machine parks when it is idle.
 
 ## Updating
 
@@ -156,13 +193,15 @@ On systemd:
 sudo systemctl restart libby-downloader.service
 ```
 
-The `--ensure` setup has no stop flag. `--foreground` writes its pid to `libby-start.pid` (`$LIBBY_HOME/libby-start.pid`; `LIBBY_HOME` defaults to the repo) and deletes that file when it exits. Stop the loop with:
+To stop a loop started with `--ensure` or `--foreground` (on a managed host, or by hand):
 
 ```bash
-kill "$(cat libby-start.pid)"
+scripts/libby-start.sh --stop
 ```
 
-The next hourly `scripts/libby-start.sh --ensure` starts a new loop. To start one immediately, run `--ensure` after that pid file is gone.
+`--stop` ends the loop, the pass it is running, that pass's browser, and the Xvfb the loop started, and releases the book claims the pass held. It is safe to run when nothing is running. A plain `kill "$(cat libby-start.pid)"` does the same cleanup, because the loop traps the signal. Claims left by a pass that was killed with `kill -9` are cleaned up by the 24-hour stale-claim rule.
+
+The next hourly `scripts/libby-start.sh --ensure` starts a new loop. To start one immediately, run `--ensure` after `--stop`.
 
 `libby_config.json`, `libby_sync_state.json`, `scripts/libby-sync.env`, and `locks/` are gitignored, so a pull leaves them in place.
 
@@ -271,6 +310,9 @@ LIBBY_PUSH_DEST=/mnt/nas/audiobooks
 * **A pass sits and then dies with `WATCHDOG`.** The pass did not write anything for `LIBBY_STALL_SECONDS` (default 1200). The next loop starts after `LIBBY_SLEEP_FAIL`.
 * **`Xvfb is not installed`.** Install the `xvfb` package, or set `LIBBY_XVFB=0` and `DISPLAY` to a display you control.
 * **`--sync` exits 2 about the library key.** Set `LIBBY_LIBRARY_KEY` to the slug in your Libby library URL.
+* **The browser does not start.** The log says which browser was chosen and prints the install command for it. Install Google Chrome (see "Which browser"), run `python -m playwright install --with-deps chromium`, or set `BROWSER_CHANNEL`.
+* **`--sync` from SSH or cron says no display.** It starts a private Xvfb on `:67` or higher by itself (`LIBBY_PRIVATE_DISPLAY_START` raises that first number, e.g. `70`; `:66` is never used); if that fails, install `xvfb` or set `DISPLAY` to a display you control.
+* **A pass was killed and a book is "claimed".** `scripts/libby-start.sh --stop` releases claims. Anything older than 24 hours is treated as stale anyway.
 * **Every title fails at search.** The search URL must contain the library key. A spinner or a missing results list is a retry, not "not owned."
 * **Goodreads exits 3 or 4.** The shelf and the profile have to be public. Run `--list-goodreads` again; a short harvest is safe to repeat.
 * **Holds or loans are not placed near the cap.** One hold slot and one loan slot are left free on purpose (`LIBBY_RESERVE_HOLDS`, `LIBBY_RESERVE_LOANS`).

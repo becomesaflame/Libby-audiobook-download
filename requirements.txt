@@ -1,3 +1,4 @@
+# Needs Python 3.10 or newer (playwright, requests and urllib3 at these versions require it).
 playwright==1.66.0
 requests==2.34.2
 playwright-stealth==2.0.3

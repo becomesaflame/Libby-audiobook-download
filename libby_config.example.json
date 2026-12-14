@@ -2,7 +2,7 @@
     "LIBRARY_CARD_NUMBER": "YOUR_CARD_NUMBER",
     "LIBBY_PASSWORD": "YOUR_PIN",
     "LIBRARY": "Your Library Name",
-    "LIBBY_LIBRARY_KEY": "your-library-key",
+    "LIBBY_LIBRARY_KEY": "",
     "LIBRARY_SEARCH_RESULT_INDEX": 0,
     "LIBRARY_CARD_USAGE_OPTION_INDEX": 0,
     "DOWNLOAD_DIRECTORY": "/mnt/nas/audiobooks",
@@ -18,5 +18,6 @@
     "LIBBY_RESERVE_LOANS": 1,
     "LIBBY_LEDGER_FILE": "",
     "LIBBY_EXISTING_BOOK_ROOTS": [],
-    "LIBBY_HISTORY_CHECK": true
+    "LIBBY_HISTORY_CHECK": true,
+    "BROWSER_CHANNEL": "auto"
 }

@@ -2,6 +2,7 @@
 # Single entry point for the downloader loop.
 #   libby-start.sh --foreground   run in the foreground (systemd; logs on stdout)
 #   libby-start.sh --ensure       start the loop only if it is not already running
+#   libby-start.sh --stop         stop the loop, its current pass, the browser and the Xvfb it started
 set -u
 
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -12,13 +13,16 @@ EXIT_STALLED=5
 
 usage() {
   cat <<EOF
-Usage: $(basename "$0") --foreground | --ensure
+Usage: $(basename "$0") --foreground | --ensure | --stop
 
   --foreground   Pass loop in the foreground. Logs go to stdout (systemd journal).
                  A stall watchdog watches $LIBBY_HEARTBEAT, not the size of stdout,
                  so a pipe or the journal still counts.
   --ensure       Idempotent starter for cron or an external hourly scheduler.
                  Does nothing if this loop is already running.
+  --stop         Stop the loop, the pass it is running, that pass's browser and the Xvfb the
+                 loop started, and release the book claims the pass held. Safe to run when
+                 nothing is running. A plain kill of the loop's pid does the same cleanup.
 
 Settings come from the environment or $LIBBY_ENV_FILE.
 See scripts/libby-sync.env.example.
@@ -63,6 +67,62 @@ kill_tree() {
   kill -TERM "$1" 2>/dev/null || true
 }
 
+# pid_running PID: alive and not a zombie.
+pid_running() {
+  [[ -d "/proc/$1" ]] || return 1
+  ! grep -q '^State:[[:space:]]*Z' "/proc/$1/status" 2>/dev/null
+}
+
+# descendants PID: every child, grandchild and so on, one per line.
+descendants() {
+  local child
+  while IFS= read -r child; do
+    [[ -n "$child" ]] || continue
+    echo "$child"
+    descendants "$child"
+  done < <(pgrep -P "$1" || true)
+}
+
+# terminate_pids PID...: TERM, wait up to LIBBY_KILL_GRACE seconds, then KILL what is left.
+terminate_pids() {
+  local p waited=0 alive
+  [[ "$#" -gt 0 ]] || return 0
+  for p in "$@"; do kill -TERM "$p" 2>/dev/null || true; done
+  while [[ "$waited" -lt "$LIBBY_KILL_GRACE" ]]; do
+    alive=0
+    for p in "$@"; do pid_running "$p" && alive=1; done
+    [[ "$alive" -eq 0 ]] && return 0
+    sleep 1
+    waited=$((waited + 1))
+  done
+  for p in "$@"; do if pid_running "$p"; then kill -KILL "$p" 2>/dev/null || true; fi; done
+}
+
+# release_claims PID...: remove the per-book claim files these processes left in locks/.
+release_claims() {
+  local p
+  for p in "$@"; do
+    rm -f "$REPO"/locks/*-"$p"-*.claim 2>/dev/null || true
+  done
+}
+
+stop_xvfb() {
+  local pidfile="$LIBBY_HOME/xvfb.pid" pid
+  [[ "${LIBBY_XVFB}" == "0" ]] && return 0
+  [[ -f "$pidfile" ]] || return 0
+  pid=$(cat "$pidfile" 2>/dev/null || true)
+  if [[ -n "$pid" ]] && pid_running "$pid"; then
+    terminate_pids "$pid"
+  fi
+  rm -f "$pidfile"
+}
+
+# Interruptible sleep: a trapped signal ends it at once (a plain sleep would delay the trap).
+nap() {
+  sleep "$1" &
+  wait "$!" 2>/dev/null || true
+}
+
 run_pass_watched() {
   local now pid hb elapsed=0
   local pass_py=${LIBBY_PASS_PY:-$REPO/scripts/run_pass.py}
@@ -102,7 +162,7 @@ run_pass_watched() {
 sleep_between_passes() {
   local total=$1 slept=0 chunk
   if ! push_configured || [[ "${LIBBY_PUSH_INTERVAL}" -le 0 ]]; then
-    sleep "$total"
+    nap "$total"
     return
   fi
   while [[ "$slept" -lt "$total" ]]; do
@@ -110,17 +170,32 @@ sleep_between_passes() {
     if [[ "$chunk" -gt "$LIBBY_PUSH_INTERVAL" ]]; then
       chunk=$LIBBY_PUSH_INTERVAL
     fi
-    sleep "$chunk"
+    nap "$chunk"
     slept=$((slept + chunk))
     "$REPO/scripts/push_done.sh" || true
   done
+}
+
+# Runs when the loop exits for any reason (kill, --stop, Ctrl-C, systemd stop): the pass, its browser, the
+# Xvfb this loop started and the book claims go with it.
+cleanup_foreground() {
+  trap - EXIT TERM INT HUP
+  local pids
+  pids=$(descendants $$ | tr '\n' ' ')
+  # shellcheck disable=SC2086
+  terminate_pids $pids
+  # shellcheck disable=SC2086
+  release_claims $pids
+  stop_xvfb
+  rm -f "$LIBBY_PIDFILE"
 }
 
 run_foreground() {
   local rc=0
   mkdir -p "$LIBBY_HOME" "$LIBBY_LOG_DIR"
   echo $$ >"$LIBBY_PIDFILE"
-  trap 'rm -f "$LIBBY_PIDFILE"' EXIT
+  trap 'exit 143' TERM INT HUP
+  trap cleanup_foreground EXIT
   export DISPLAY="$LIBBY_DISPLAY"
   export PLAYWRIGHT_BROWSERS_PATH
   cd "$REPO" || exit 1
@@ -185,6 +260,37 @@ run_ensure() {
   echo "$(date '+%F %T') started libby-start pid $(cat "$LIBBY_PIDFILE" 2>/dev/null || echo "$!")"
 }
 
+run_stop() {
+  local pid="" loops="" p cmd all="" found=0
+  if [[ -f "$LIBBY_PIDFILE" ]]; then
+    pid=$(cat "$LIBBY_PIDFILE" 2>/dev/null || true)
+    if [[ -n "$pid" ]] && pid_running "$pid"; then loops="$pid"; fi
+  fi
+  for p in $(pgrep -f "$REPO/scripts/libby-start.sh --foreground" || true); do
+    [[ "$p" == "$$" || "$p" == "$pid" ]] && continue
+    cmd=$(tr '\0' ' ' <"/proc/$p/cmdline" 2>/dev/null || true)
+    if [[ "$cmd" == *"libby-start.sh --foreground"* ]]; then loops="$loops $p"; fi
+  done
+  for p in $loops; do
+    all="$all $p $(descendants "$p" | tr '\n' ' ')"
+    found=1
+  done
+  if [[ "$found" -eq 1 ]]; then
+    # The loop first: its own trap stops the pass, the browser and the Xvfb. Then sweep what is left.
+    # shellcheck disable=SC2086
+    terminate_pids $loops
+    # shellcheck disable=SC2086
+    terminate_pids $all
+    # shellcheck disable=SC2086
+    release_claims $all
+    echo "$(date '+%F %T') stopped libby-start (pid$loops) and its $(( $(echo $all | wc -w) - $(echo $loops | wc -w) )) child process(es)"
+  else
+    echo "$(date '+%F %T') libby-start is not running"
+  fi
+  stop_xvfb
+  rm -f "$LIBBY_PIDFILE"
+}
+
 if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
   return 0
 fi
@@ -194,6 +300,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --foreground) mode=foreground ;;
     --ensure) mode=ensure ;;
+    --stop) mode=stop ;;
     -h|--help) usage; exit 0 ;;
     *)
       echo "Unknown argument: $1" >&2
@@ -209,8 +316,8 @@ if [[ -z "$mode" ]]; then
   exit 2
 fi
 
-if [[ "$mode" == "foreground" ]]; then
-  run_foreground
-else
-  run_ensure
-fi
+case "$mode" in
+  foreground) run_foreground ;;
+  stop) run_stop ;;
+  *) run_ensure ;;
+esac
