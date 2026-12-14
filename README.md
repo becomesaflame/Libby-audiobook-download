@@ -16,7 +16,7 @@ An empty shelf is a normal shelf, not an error. The log never shows your full ca
 
 * Linux, **Python 3.10 or newer** (the pinned Playwright, requests and urllib3 need it; the script exits with a clear message on an older Python), and `python3-venv`. Debian 12 and Ubuntu 22.04 and later ship 3.10+.
 * The packages in `requirements.txt` (`playwright==1.66.0`, `requests==2.34.2`, `playwright-stealth==2.0.3`)
-* A browser: **Google Chrome** (recommended) or Playwright's own Chromium. The install step below gets Playwright's Chromium; Chrome is optional. See "Which browser" below.
+* A browser: **Google Chrome**. It is the only browser a full download has been tested on, and the install step below installs it. If you cannot install Chrome, Playwright's own Chromium is a fallback; see "Which browser" below.
 * `xvfb` (`sudo apt install xvfb` on Debian and Ubuntu), unless you already have a display and set `LIBBY_XVFB=0`
 * `rsync` and `ssh` only if you turn on the optional copy hook
 * A public Goodreads profile and a public shelf. Private shelves are not supported. The official Goodreads API has been closed to new keys since December 2020, and the old shelf RSS feed returns 404.
@@ -35,26 +35,33 @@ The rest of these steps assume you are in that directory.
 python3 -m venv .venv
 . .venv/bin/activate
 pip install -r requirements.txt
-python -m playwright install --with-deps chromium
+python -m playwright install --with-deps chrome
 ```
 
-`--with-deps` installs the system libraries Chromium needs. On Debian and Ubuntu it uses apt and may ask for sudo. If those libraries are already installed, `python -m playwright install chromium` is enough. The browser goes into Playwright's normal cache (`~/.cache/ms-playwright`), and the scripts use that same cache. Nothing is downloaded a second time unless you set `PLAYWRIGHT_BROWSERS_PATH` yourself.
-
-### Which browser
-
-By default (`BROWSER_CHANNEL` is `auto`) the downloader uses **Google Chrome when it is installed and Playwright's bundled Chromium when it is not**. The first line of each log says which one it picked. Pick one yourself with `BROWSER_CHANNEL` in `libby_config.json` or `LIBBY_BROWSER_CHANNEL` in the environment: `auto`, `chrome`, `chromium`, or another Playwright channel such as `msedge`.
-
-Chrome is the browser this project was developed and run against, and it is the safer choice for playback: the downloader plays each audiobook in the page and captures the parts, which depends on the audio and video codecs the browser ships. Playwright's Chromium decodes the codecs Libby uses on current builds, so `chromium` is a supported fallback, but the long-term live runs have all been on Chrome. To install Chrome:
+This installs **Google Chrome**. On Debian and Ubuntu, `--with-deps` uses apt and may ask for sudo. You can also install Chrome by hand:
 
 ```bash
-# Debian / Ubuntu, any user with sudo (installs the .deb and its dependencies)
-python -m playwright install --with-deps chrome
-# or by hand
 wget https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb
 sudo apt install ./google-chrome-stable_current_amd64.deb
 ```
 
-If the chosen browser is missing, the run prints this same advice and how to switch (`BROWSER_CHANNEL`) instead of a raw Playwright error.
+If you cannot install Chrome, install Playwright's Chromium instead and read "Which browser" below first:
+
+```bash
+python -m playwright install --with-deps chromium
+```
+
+If the system libraries are already installed, you can leave out `--with-deps`. The browser goes into Playwright's normal cache (`~/.cache/ms-playwright`), and the scripts use that same cache. Nothing is downloaded a second time unless you set `PLAYWRIGHT_BROWSERS_PATH` yourself.
+
+### Which browser
+
+By default (`BROWSER_CHANNEL` is `auto`) the downloader uses **Google Chrome when it is installed and Playwright's bundled Chromium when it is not**. If you installed Chrome in the step above, it uses Chrome. The first line of each log says which browser it picked. Pick one yourself with `BROWSER_CHANNEL` in `libby_config.json` or `LIBBY_BROWSER_CHANNEL` in the environment: `auto`, `chrome`, `chromium`, or another Playwright channel such as `msedge`.
+
+**Chrome is the recommended browser.** It is the one this project was developed and run against, and the only one a full download has been tested on. The downloader plays each audiobook in the page and captures the parts, and that depends on the audio and video codecs the browser ships.
+
+**Playwright's Chromium is a fallback**, for machines where Chrome cannot be installed. On current builds it decodes the codecs Libby uses, but full downloads on it have not been tested. To use it, install it with `python -m playwright install --with-deps chromium`. With `auto`, it is used only when Chrome is not installed. To force it, set `BROWSER_CHANNEL` to `chromium`.
+
+If the chosen browser is missing, the run prints the matching install command and how to switch (`BROWSER_CHANNEL`) instead of a raw Playwright error.
 
 ## Configuration
 
@@ -179,10 +186,12 @@ git pull
 pip install -r requirements.txt
 ```
 
-If the Playwright version in `requirements.txt` changed, install Chromium again:
+If the Playwright version in `requirements.txt` changed, install the browser again. Use the Chrome command below, or the Chromium one if you use the Chromium fallback:
 
 ```bash
-python -m playwright install --with-deps chromium
+python -m playwright install --with-deps chrome
+# fallback only:
+# python -m playwright install --with-deps chromium
 ```
 
 Then restart the loop.
@@ -310,7 +319,7 @@ LIBBY_PUSH_DEST=/mnt/nas/audiobooks
 * **A pass sits and then dies with `WATCHDOG`.** The pass did not write anything for `LIBBY_STALL_SECONDS` (default 1200). The next loop starts after `LIBBY_SLEEP_FAIL`.
 * **`Xvfb is not installed`.** Install the `xvfb` package, or set `LIBBY_XVFB=0` and `DISPLAY` to a display you control.
 * **`--sync` exits 2 about the library key.** Set `LIBBY_LIBRARY_KEY` to the slug in your Libby library URL.
-* **The browser does not start.** The log says which browser was chosen and prints the install command for it. Install Google Chrome (see "Which browser"), run `python -m playwright install --with-deps chromium`, or set `BROWSER_CHANNEL`.
+* **The browser does not start.** The log says which browser was chosen and prints the install command for it. Install Google Chrome with `python -m playwright install --with-deps chrome` (see "Install" and "Which browser"). If you cannot install Chrome, install Playwright's Chromium with `python -m playwright install --with-deps chromium` instead; full downloads on it are untested. Or set `BROWSER_CHANNEL` to pick a browser.
 * **`--sync` from SSH or cron says no display.** It starts a private Xvfb on `:67` or higher by itself (`LIBBY_PRIVATE_DISPLAY_START` raises that first number, e.g. `70`; `:66` is never used); if that fails, install `xvfb` or set `DISPLAY` to a display you control.
 * **A pass was killed and a book is "claimed".** `scripts/libby-start.sh --stop` releases claims. Anything older than 24 hours is treated as stale anyway.
 * **Every title fails at search.** The search URL must contain the library key. A spinner or a missing results list is a retry, not "not owned."
