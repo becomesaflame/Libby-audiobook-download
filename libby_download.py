@@ -285,7 +285,6 @@ def http_get(url, deadline_s=300, retries=2, retry_wait_s=3, **kwargs):
     raise last_error
 
 # --- Testing Configuration ---
-AUTO_SELECT_FIRST_AUDIOBOOK = True  # Set to False for manual selection
 
 # Playwright action/navigation timeout. Raise this on slow connections; short
 # intentional probe timeouts (chapter buttons, optional Next) stay hardcoded.
@@ -954,7 +953,7 @@ def _save_downloaded_part_bytes(part_number, body):
         print(f"  Direct fetch of Part {part_number} did not return audio")
         return False
     file_name = f"Part_{part_number:02d}.mp3"
-    file_path = os.path.join(config['DOWNLOAD_DIRECTORY'], file_name)
+    file_path = os.path.join(config['_DOWNLOAD_DIR'], file_name)
     if os.path.exists(file_path) and len(body) < os.path.getsize(file_path):
         print(f"  Skipping {file_name}: already have larger file ({os.path.getsize(file_path)} bytes)")
         with active_downloads_lock:
@@ -1079,20 +1078,27 @@ def default_download_directory():
 
 
 def resolve_audiobooks_root(config=None, cli_override=None):
-    """Where audiobook folders are written.
+    """Where audiobook folders are written. Returns ``(path, source)``.
 
-    Precedence: ``--audiobooks-root``, then ``LIBBY_AUDIOBOOKS_ROOT``, then
-    ``LIBBY_DOWNLOAD_DIRECTORY``, then config ``AUDIOBOOKS_ROOT``, then config
-    ``DOWNLOAD_DIRECTORY``, then the historical default. Returns ``(path, source)``.
+    The documented setting is AUDIOBOOKS_ROOT in libby_config.json, with the
+    LIBBY_AUDIOBOOKS_ROOT environment variable and the --audiobooks-root flag
+    as overrides. Precedence: --audiobooks-root, LIBBY_AUDIOBOOKS_ROOT,
+    AUDIOBOOKS_ROOT, then ./Libby_Audiobook_Downloads.
+
+    Legacy names from older versions are still read, quietly, so existing
+    setups keep working in the same order as before: LIBBY_DOWNLOAD_DIRECTORY
+    (environment) right after LIBBY_AUDIOBOOKS_ROOT, and the config key
+    DOWNLOAD_DIRECTORY right after AUDIOBOOKS_ROOT. They are not documented
+    and nothing writes them any more.
     """
     config = config or {}
     if cli_override and str(cli_override).strip():
         return str(cli_override).strip(), 'cli'
-    for env_name in ('LIBBY_AUDIOBOOKS_ROOT', 'LIBBY_DOWNLOAD_DIRECTORY'):
+    for env_name in ('LIBBY_AUDIOBOOKS_ROOT', 'LIBBY_DOWNLOAD_DIRECTORY'):  # second one is legacy
         value = os.environ.get(env_name, '').strip()
         if value:
             return value, 'env:' + env_name
-    for key in ('AUDIOBOOKS_ROOT', 'DOWNLOAD_DIRECTORY'):
+    for key in ('AUDIOBOOKS_ROOT', 'DOWNLOAD_DIRECTORY'):  # second one is legacy
         value = config.get(key)
         if isinstance(value, str) and value.strip():
             return value.strip(), 'config:' + key
@@ -1100,28 +1106,30 @@ def resolve_audiobooks_root(config=None, cli_override=None):
 
 
 def _apply_audiobooks_root(config, interactive, cli_override=None):
-    """Set config['DOWNLOAD_DIRECTORY'] to the runtime audiobooks root.
+    """Resolve the audiobooks root and store it as the runtime value config['_DOWNLOAD_DIR'].
 
-    A CLI or env override is not written back over the saved DOWNLOAD_DIRECTORY.
-    When nothing is configured and this is interactive, the historical prompt
-    still runs. When nothing is configured and this is not interactive, the
-    historical default is used in memory only.
+    ``_DOWNLOAD_DIR`` is internal: the folder files are written into right now
+    (the audiobooks root between books, one book's own folder during a
+    download). It starts with an underscore, so save_config never writes it, and
+    it is never the user's saved AUDIOBOOKS_ROOT. A flag or environment override
+    is used for the run only and is never saved.
+
+    When nothing is configured and this is interactive, the first-run prompt
+    asks for the folder and saves it as AUDIOBOOKS_ROOT. When nothing is
+    configured and this is not interactive, ./Libby_Audiobook_Downloads is used
+    in memory only.
     """
-    saved = config.get('DOWNLOAD_DIRECTORY')
-    saved = saved.strip() if isinstance(saved, str) else ''
     path, source = resolve_audiobooks_root(config, cli_override=cli_override)
     if source == 'default' and interactive:
-        typed = input(f"Enter download directory (default: {path}): ") or path
-        config['DOWNLOAD_DIRECTORY'] = typed
+        typed = input(f"Enter the folder to save audiobooks in (default: {path}): ").strip() or path
+        config['AUDIOBOOKS_ROOT'] = typed
         save_config(config)
         path = typed
-        source = 'config:DOWNLOAD_DIRECTORY'
-        saved = typed
+        source = 'config:AUDIOBOOKS_ROOT'
     elif source != 'default' and source != 'config:DOWNLOAD_DIRECTORY':
         print(f"Audiobooks root ({source}): {path}")
-    config['_SAVED_DOWNLOAD_DIRECTORY'] = saved
     config['_AUDIOBOOKS_ROOT_SOURCE'] = source
-    config['DOWNLOAD_DIRECTORY'] = path
+    config['_DOWNLOAD_DIR'] = path
     if source != 'default' and path and not os.path.exists(path):
         os.makedirs(path)
         print(f"Created download directory: {path}")
@@ -1133,7 +1141,7 @@ def load_config(interactive=True, cli_audiobooks_root=None):
 
     Sync mode passes interactive=False so a cron run never blocks on input().
     Missing card fields stay missing and the caller reports them. The audiobooks
-    root falls back to ./Libby_Audiobook_Downloads when no directory is configured.
+    root falls back to ./Libby_Audiobook_Downloads when no folder is configured.
     """
     config = {}
     if os.path.exists(CONFIG_FILE):
@@ -1155,8 +1163,8 @@ def load_config(interactive=True, cli_audiobooks_root=None):
 
     # Check for required fields and prompt if missing.
     # LIBRARY_CARD_USAGE_OPTION_INDEX and LIBRARY_SEARCH_RESULT_INDEX are handled dynamically in run().
-    # The download directory is resolved separately so a CLI/env/AUDIOBOOKS_ROOT
-    # override does not get prompted away.
+    # The audiobooks folder is resolved separately so a flag, environment
+    # or AUDIOBOOKS_ROOT setting does not get prompted away.
     required_fields = ['LIBRARY_CARD_NUMBER', 'LIBBY_PASSWORD', 'LIBRARY']
     for field in required_fields:
         if field not in config or not config[field]:
@@ -1175,22 +1183,11 @@ def load_config(interactive=True, cli_audiobooks_root=None):
 def save_config(config_data):
     """Saves configuration to a JSON file.
 
-    Runtime-only keys (names starting with ``_``) are omitted. A CLI or
-    environment override, or ``AUDIOBOOKS_ROOT``, does not replace a saved
-    ``DOWNLOAD_DIRECTORY``.
+    Runtime-only keys (names starting with an underscore, such as
+    ``_DOWNLOAD_DIR``) are never written. Every other key the user has is kept
+    as it is, including a legacy DOWNLOAD_DIRECTORY.
     """
-    to_save = {}
-    for key, value in config_data.items():
-        if str(key).startswith('_'):
-            continue
-        to_save[key] = value
-    source = config_data.get('_AUDIOBOOKS_ROOT_SOURCE') or ''
-    if source == 'cli' or str(source).startswith('env:') or source == 'config:AUDIOBOOKS_ROOT':
-        saved = config_data.get('_SAVED_DOWNLOAD_DIRECTORY') or ''
-        if saved:
-            to_save['DOWNLOAD_DIRECTORY'] = saved
-        else:
-            to_save.pop('DOWNLOAD_DIRECTORY', None)
+    to_save = {key: value for key, value in config_data.items() if not str(key).startswith('_')}
     with open(CONFIG_FILE, 'w') as f:
         json.dump(to_save, f, indent=4)
     print(f"Saved configuration to {CONFIG_FILE}.")
@@ -3754,43 +3751,6 @@ def return_success_text(labels, body_text=''):
     return any(phrase in combined for phrase in phrases)
 
 
-def explain_missing_audiobook(page, requested_title):
-    """Explain why a requested title isn't a downloadable loan.
-
-    Returns the borrowed title string if the user borrowed a matching hold via
-    the in-script menu; otherwise None (caller should stop).
-    """
-    hold_titles, _ = collect_shelf_audiobook_holds(page)
-    for hold_title in hold_titles:
-        if title_matches(requested_title, hold_title):
-            hold_status = ''
-            tiles = audiobook_hold_tiles(page)
-            for i in range(tiles.count()):
-                tile = tiles.nth(i)
-                title_element = tile.locator('.title-tile-title').first
-                try:
-                    if title_element and title_matches(
-                        requested_title, normalize_text(title_element.text_content())
-                    ):
-                        hold_status = hold_status_from_tile(tile)
-                        break
-                except Exception:
-                    continue
-            return explain_hold_not_borrowed(requested_title, hold_status, page=page)
-
-    ebook_titles, _ = collect_shelf_titles(page, 'data-title-tile-format_book')
-    for ebook_title in ebook_titles:
-        if title_matches(requested_title, ebook_title):
-            print(f"\nCannot download '{requested_title}': that title is on your shelf as an ebook, not an audiobook.")
-            print("This script only downloads audiobooks (MP3 parts from the Libby player).")
-            print("In Libby, search for the title again and borrow the audiobook edition (headphones icon),")
-            print("then re-run this script once it appears on your shelf with 'Open Audiobook'.")
-            return None
-    print(f"\n'{requested_title}' was not found as an audiobook on your shelf.")
-    print("Make sure you've borrowed the audiobook edition and it shows 'Open Audiobook' in Libby.")
-    return None
-
-
 def normalize_text(text):
     """Collapse Libby's non-breaking spaces and HTML entities into normal spaces."""
     if not text:
@@ -4306,7 +4266,7 @@ def handle_request(request):
         # Proceed with download for the derived part_number using requests library
         print(f"Processing CDN audio for derived Part {part_number}: {cdn_audio_url}")
         file_name = f"Part_{part_number:02d}.mp3"
-        file_path = os.path.join(config['DOWNLOAD_DIRECTORY'], file_name)
+        file_path = os.path.join(config['_DOWNLOAD_DIR'], file_name)
 
         # Fast skip: if we already have this part on disk and it's the same size as
         # the remote part, don't re-download it (saves lots of time on reruns/debugging).
@@ -4472,7 +4432,7 @@ def seek_search_for_part(page, player_frame, target, lo_px, hi_px, max_probes=20
 def download_playing_audiobook(page, book_download_dir, title_metadata, selected_title, selected_author=''):
     """Rewind and download parts for an audiobook whose Libby player is already open.
 
-    config['DOWNLOAD_DIRECTORY'] must already be the book folder. Returns how
+    config['_DOWNLOAD_DIR'] must already be the book folder. Returns how
     many mp3 files are in that folder. This is the same forward pass the
     interactive shelf flow uses.
     """
@@ -5302,13 +5262,13 @@ def _run(sync=False, audiobooks_root=None, recheck_days=30, limit=None, headless
                 print(f"  - {problem}")
             return 2
 
-    download_dir = config.get('DOWNLOAD_DIRECTORY')
+    download_dir = config.get('_DOWNLOAD_DIR')
     if download_dir and not os.path.exists(download_dir) and not led.is_read_only():
         os.makedirs(download_dir)
         print(f"Created download directory: {download_dir}")
 
-    # Playwright Browser Settings - now uses HEADLESS_MODE from config
-    HEADLESS_MODE = bool(headless) # False shows Chrome on the chosen screen
+    # Playwright Browser Settings: headless only with --headless; otherwise the browser is shown on the chosen screen
+    HEADLESS_MODE = bool(headless)
 
     # Initialize Playwright with the stealth plugin
     with Stealth().use_sync(sync_playwright()) as p:
@@ -5361,7 +5321,7 @@ def _run(sync=False, audiobooks_root=None, recheck_days=30, limit=None, headless
                 print(f"{e}.")
                 return None
 
-            base_download_dir = config['DOWNLOAD_DIRECTORY']
+            base_download_dir = config['_DOWNLOAD_DIR']
             downloaded_this_session = []
             menu_claim = None
 
@@ -5395,15 +5355,7 @@ def _run(sync=False, audiobooks_root=None, recheck_days=30, limit=None, headless
                         if downloaded_this_session:
                             break
                         print("No borrowed audiobooks found on your shelf.")
-                        preselect_title = (
-                            normalize_text(os.environ.get('LIBBY_BOOK_TITLE', '')) if first_book else ''
-                        )
-                        if preselect_title:
-                            borrowed = explain_missing_audiobook(page, preselect_title)
-                            if not borrowed:
-                                return
-                            force_select_title = borrowed
-                        elif hold_titles:
+                        if hold_titles:
                             borrowed = prompt_borrow_hold(page)
                             if not borrowed:
                                 return
@@ -5455,10 +5407,6 @@ def _run(sync=False, audiobooks_root=None, recheck_days=30, limit=None, headless
                             for title in ebook_titles:
                                 print(f"  - {title}")
     
-                        # Non-interactive preselect by title (for unattended/testing runs):
-                        preselect_title = (
-                            normalize_text(os.environ.get('LIBBY_BOOK_TITLE', '')) if first_book else ''
-                        )
                         if force_select_title:
                             matches = [
                                 i for i, t in enumerate(audiobook_titles)
@@ -5467,40 +5415,7 @@ def _run(sync=False, audiobooks_root=None, recheck_days=30, limit=None, headless
                             choice_index = matches[0] if matches else 0
                             selected_title = audiobook_titles[choice_index]
                             print(f"Continuing with newly borrowed audiobook: '{selected_title}'")
-                        elif preselect_title:
-                            preselect_matches = [
-                                i for i, t in enumerate(audiobook_titles)
-                                if title_matches(preselect_title, t)
-                            ]
-                            if preselect_matches:
-                                choice_index = preselect_matches[0]
-                                selected_title = audiobook_titles[choice_index]
-                                print(f"Preselected via LIBBY_BOOK_TITLE={preselect_title!r}: '{selected_title}'")
-                            else:
-                                borrowed = explain_missing_audiobook(page, preselect_title)
-                                if not borrowed:
-                                    return
-                                if borrow_success_visible(page, borrowed):
-                                    opened_from_borrow_success = True
-                                    selected_title, selected_author = scrape_borrow_success_biblio(page)
-                                    if not selected_title:
-                                        selected_title = borrowed
-                                else:
-                                    audiobook_titles, audiobook_authors, tile_indices = collect_available_audiobook_loans(
-                                        page, downloaded_this_session
-                                    )
-                                    matches = [
-                                        i for i, t in enumerate(audiobook_titles)
-                                        if title_matches(borrowed, t)
-                                    ]
-                                    if not matches:
-                                        print("Borrow finished but the title did not appear as a loan.")
-                                        pause_browser_for_manual_borrow()
-                                        return
-                                    choice_index = matches[0]
-                                    selected_title = audiobook_titles[choice_index]
-                                print(f"Continuing with newly borrowed audiobook: '{selected_title}'")
-                        elif AUTO_SELECT_FIRST_AUDIOBOOK and len(audiobook_titles) == 1 and first_book:
+                        elif len(audiobook_titles) == 1 and first_book:
                             choice_index = 0
                             selected_title = audiobook_titles[choice_index]
                             print(f"Auto-selected the only audiobook on the shelf: '{selected_title}'")
@@ -5605,7 +5520,7 @@ def _run(sync=False, audiobooks_root=None, recheck_days=30, limit=None, headless
                         )
     
                     book_download_dir = build_book_download_dir(
-                        config['DOWNLOAD_DIRECTORY'],
+                        config['_DOWNLOAD_DIR'],
                         title_metadata,
                         fallback_title=selected_title,
                         fallback_author=selected_author,
@@ -5613,7 +5528,7 @@ def _run(sync=False, audiobooks_root=None, recheck_days=30, limit=None, headless
                     print(f"Download directory for this book: {book_download_dir}")
                     os.makedirs(book_download_dir, exist_ok=True)
                     download_cover_image(title_metadata.get('cover_url'), book_download_dir)
-                    config['DOWNLOAD_DIRECTORY'] = book_download_dir
+                    config['_DOWNLOAD_DIR'] = book_download_dir
                     book_folder_name = os.path.basename(book_download_dir)
     
                     if not click_open_audiobook(page, tile=selected_tile):
@@ -5670,7 +5585,7 @@ def _run(sync=False, audiobooks_root=None, recheck_days=30, limit=None, headless
                     menu_claim.release()
                     menu_claim = None
                 reset_download_state()
-                config['DOWNLOAD_DIRECTORY'] = base_download_dir
+                config['_DOWNLOAD_DIR'] = base_download_dir
 
                 if not navigate_to_shelf(page, base_download_dir):
                     break
@@ -6222,6 +6137,9 @@ def cmd_interactive(args):
         print(exc)
         return 2
     print(plan.describe())
+    if os.environ.get('LIBBY_BOOK_TITLE'):
+        print('LIBBY_BOOK_TITLE is no longer used. To download a book you already borrowed without a menu, '
+              'run: python libby_download.py --title "TITLE"')
     if not plan.visible:
         print("Warning: option M (leave the browser open so you can borrow by hand) will not be visible "
               "on this screen. Use --display :N on a desktop, or run where a screen exists.")
@@ -6380,7 +6298,7 @@ def find_loan_for_edition(loans, media_id, title, author=''):
 
 def cli_config_problems(cfg):
     problems = []
-    for field in ('LIBRARY_CARD_NUMBER', 'LIBBY_PASSWORD', 'LIBRARY', 'DOWNLOAD_DIRECTORY'):
+    for field in ('LIBRARY_CARD_NUMBER', 'LIBBY_PASSWORD', 'LIBRARY'):
         if not (cfg or {}).get(field):
             problems.append(f'{field} is missing from {CONFIG_FILE}.')
     for field in ('LIBRARY_SEARCH_RESULT_INDEX', 'LIBRARY_CARD_USAGE_OPTION_INDEX'):
@@ -6612,7 +6530,7 @@ def warn_if_known(mode, title, author='', page=None, check_history=False, media_
             found.append(f"the state file has it as completed ({rec.get('source') or 'automatic'}"
                          + (f", {rec['path']}" if rec.get('path') else '') + ")")
         cfg = config if isinstance(config, dict) else {}
-        root = cfg.get('DOWNLOAD_DIRECTORY') or resolve_audiobooks_root(cfg)[0]
+        root = cfg.get('_DOWNLOAD_DIR') or resolve_audiobooks_root(cfg)[0]
         ledger = led.load_ledger(led.resolve_ledger_path(root, cfg))
         hit = led.find_entry(ledger, title, author, media_ids=media_ids)
         if hit:
@@ -6648,7 +6566,7 @@ def record_interactive_download(title, author, book_dir, parts, media_ids=()):
             print("[ledger] not recording this download: its parts did not verify to the last chapter.")
             return None
         cfg = config if isinstance(config, dict) else {}
-        root = cfg.get('DOWNLOAD_DIRECTORY') or resolve_audiobooks_root(cfg)[0]
+        root = cfg.get('_DOWNLOAD_DIR') or resolve_audiobooks_root(cfg)[0]
         key = led.record_book(led.resolve_ledger_path(root, cfg), title, author, led.SOURCE_INTERACTIVE,
                               media_ids=media_ids, book_path=book_dir, parts=parts or 0)
         print(f"[ledger] recorded '{title}' in the ledger.")
@@ -6699,6 +6617,16 @@ def cmd_edition(args):
         return 2
 
 
+def _read_config_quietly():
+    """The saved libby_config.json as a dict, or {} when it is missing or unreadable. Prints nothing."""
+    try:
+        with open(CONFIG_FILE, 'r') as handle:
+            data = json.load(handle)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
 def main(argv=None):
     """CLI entry. No flags keeps the interactive Libby download flow."""
     parser = argparse.ArgumentParser(description='Download Libby audiobooks.', allow_abbrev=False)
@@ -6707,8 +6635,8 @@ def main(argv=None):
         action='store_true',
         help=(
             'Print title and author from the public Goodreads shelf in '
-            'libby_config.json (GOODREADS_USER_ID / GOODREADS_SHELF / '
-            'GOODREADS_METHOD) and exit. Does not sign in to Libby.'
+            'libby_config.json (GOODREADS_USER_ID / GOODREADS_SHELF) and exit. '
+            'Does not sign in to Libby.'
         ),
     )
     parser.add_argument(
@@ -6727,9 +6655,9 @@ def main(argv=None):
         default=None,
         help=(
             'Days to wait before searching again for a Want to Read title the '
-            'library does not carry. Default 30. LIBBY_RECHECK_DAYS is used '
-            'when this flag is omitted. Titles already held or borrowed are '
-            'not delayed.'
+            'library does not carry. Default 30. When this flag is omitted, the '
+            'LIBBY_RECHECK_DAYS environment variable or config key is used. Titles '
+            'already held or borrowed are not delayed.'
         ),
     )
     parser.add_argument(
@@ -6749,10 +6677,9 @@ def main(argv=None):
         '--audiobooks-root',
         default=None,
         help=(
-            'Folder where downloaded audiobooks are saved. Overrides '
-            'LIBBY_AUDIOBOOKS_ROOT, LIBBY_DOWNLOAD_DIRECTORY, AUDIOBOOKS_ROOT, '
-            'and DOWNLOAD_DIRECTORY for this run. Unset keeps the configured '
-            'directory, or ./Libby_Audiobook_Downloads when that is unset too.'
+            'Folder where downloaded audiobooks are saved, for this run only. Overrides the '
+            'LIBBY_AUDIOBOOKS_ROOT environment variable and AUDIOBOOKS_ROOT in libby_config.json. '
+            'Without any of them, ./Libby_Audiobook_Downloads is used.'
         ),
     )
     parser.add_argument(
@@ -6862,7 +6789,7 @@ def main(argv=None):
     if args.sync:
         from libby_sync import resolve_recheck_days
         try:
-            recheck_days = resolve_recheck_days(args.recheck_days)
+            recheck_days = resolve_recheck_days(args.recheck_days, config=_read_config_quietly())
         except ValueError as exc:
             print(exc)
             return 2

@@ -497,7 +497,7 @@ class TestDownloadRetryAndCompleteness(unittest.TestCase):
             ld.last_download_status.update(status)
             return len(files)
 
-        with patch.object(ld, 'config', {'DOWNLOAD_DIRECTORY': '/root'}), \
+        with patch.object(ld, 'config', {'_DOWNLOAD_DIR': '/root'}), \
                 patch('libby_sync.navigate_to_shelf', return_value=True), \
                 patch('libby_sync.build_book_download_dir', return_value=folder), \
                 patch('libby_sync.download_cover_image'), \

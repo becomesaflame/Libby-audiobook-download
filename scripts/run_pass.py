@@ -92,8 +92,4 @@ limit = os.environ.get("LIBBY_LIMIT") or ""
 if limit:
     args += ["--limit", str(limit)]
 
-if os.environ.get("LIBBY_MASK_CHECK") == "1":
-    sys.stdout.write("card=" + card + " pin=" + pin + "\n")
-    sys.exit(0)
-
 sys.exit(ld.main(args) or 0)

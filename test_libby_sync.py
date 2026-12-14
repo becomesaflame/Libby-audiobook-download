@@ -162,7 +162,7 @@ class TestSyncConfig(unittest.TestCase):
             'LIBRARY_CARD_NUMBER': 'x',
             'LIBBY_PASSWORD': 'y',
             'LIBRARY': 'z',
-            'DOWNLOAD_DIRECTORY': '/tmp',
+            '_DOWNLOAD_DIR': '/tmp',
             'LIBRARY_SEARCH_RESULT_INDEX': 0,
             'LIBRARY_CARD_USAGE_OPTION_INDEX': 0,
         })

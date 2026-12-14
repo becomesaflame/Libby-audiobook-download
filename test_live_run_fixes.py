@@ -132,14 +132,13 @@ class TestSyncConfigIdentity(unittest.TestCase):
 
         def fake_fetch(config, **kwargs):
             seen['user'] = config.get('GOODREADS_USER_ID')
-            seen['directory'] = config.get('DOWNLOAD_DIRECTORY')
+            seen['directory'] = config.get('_DOWNLOAD_DIR')
             return {'books': [], 'complete': True, 'method': 'widget', 'shelf_count': 0}
 
         loaded = {
             'GOODREADS_USER_ID': '42',
             'GOODREADS_SHELF': 'to-read',
-            'GOODREADS_METHOD': 'widget',
-            'DOWNLOAD_DIRECTORY': '/mnt/nas/audiobooks',
+            '_DOWNLOAD_DIR': '/mnt/nas/audiobooks',
             'LIBBY_LIBRARY_KEY': 'bpl',
         }
         try:

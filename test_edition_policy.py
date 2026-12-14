@@ -557,7 +557,7 @@ class TestCliRecordMerge(unittest.TestCase):
 
 
 CFG = {'LIBRARY_CARD_NUMBER': '29999012345678', 'LIBBY_PASSWORD': '4321', 'LIBRARY': 'Boston Public Library',
-       'DOWNLOAD_DIRECTORY': '/tmp/books', 'LIBRARY_SEARCH_RESULT_INDEX': 0, 'LIBRARY_CARD_USAGE_OPTION_INDEX': 0}
+       '_DOWNLOAD_DIR': '/tmp/books', 'LIBRARY_SEARCH_RESULT_INDEX': 0, 'LIBRARY_CARD_USAGE_OPTION_INDEX': 0}
 EDITIONS = [
     {'title': TITLE, 'author': AUTHOR, 'format': 'audiobook', 'index': 0, 'title_id': A,
      'narrators': ['Simon Jones'], 'publisher': 'Simon & Schuster Audio'},

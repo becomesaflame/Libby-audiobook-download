@@ -28,7 +28,10 @@ if [[ -z "$SOURCE" && -f "$LIBBY_CONFIG" ]]; then
 import json, sys
 with open(sys.argv[1], "r", encoding="utf-8") as handle:
     cfg = json.load(handle)
-print(cfg.get("AUDIOBOOKS_ROOT") or cfg.get("DOWNLOAD_DIRECTORY") or "")
+# Same order as the downloader: environment, then AUDIOBOOKS_ROOT, then the legacy names.
+import os
+print(os.environ.get("LIBBY_AUDIOBOOKS_ROOT") or os.environ.get("LIBBY_DOWNLOAD_DIRECTORY")
+      or cfg.get("AUDIOBOOKS_ROOT") or cfg.get("DOWNLOAD_DIRECTORY") or "")
 PY
 )
 fi
