@@ -462,7 +462,7 @@ class TestSyncPass(SyncCase):
     def test_building_the_context_reads_everything_once(self):
         write_audio(os.path.join(self.root, 'Niven, Larry', 'Ringworld'), ['Part_01.mp3'])
         led.record_book(self.ledger_path, TITLE, AUTHOR, 'x')
-        config = {'DOWNLOAD_DIRECTORY': self.root}
+        config = {'_DOWNLOAD_DIR': self.root}
         state = empty_sync_state()
         page = object()
         with Printed(), patch('libby_sync.fetch_libby_history', return_value=[{'title': 'T'}]) as fetch:
@@ -559,7 +559,7 @@ class TestHumanModes(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         self.root = self._tmp.name
         self.state_path = os.path.join(self.root, 'state.json')
-        patcher = patch.object(ld, 'config', {'DOWNLOAD_DIRECTORY': self.root})
+        patcher = patch.object(ld, 'config', {'_DOWNLOAD_DIR': self.root})
         patcher.start()
         self.addCleanup(patcher.stop)
 

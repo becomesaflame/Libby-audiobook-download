@@ -270,7 +270,7 @@ class TestLimitAndFlags(unittest.TestCase):
     def test_run_does_not_create_the_download_folder_in_a_dry_run(self):
         with tempfile.TemporaryDirectory() as tmp:
             target = os.path.join(tmp, 'books')
-            cfg = {'DOWNLOAD_DIRECTORY': target}
+            cfg = {'AUDIOBOOKS_ROOT': target}
             with patch.object(ld, 'prepare_sync_display', return_value=None), \
                     patch.object(ld, 'load_config', return_value=cfg), \
                     patch('libby_sync.sync_config_problems', return_value=[]), \

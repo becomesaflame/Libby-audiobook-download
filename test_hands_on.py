@@ -18,7 +18,7 @@ test_support.isolate_claims()
 TITLE, AUTHOR = 'The Unwanteds', 'Lisa McMann'
 A, B = '534859', '2038255'
 CFG = {'LIBRARY_CARD_NUMBER': '29999012345678', 'LIBBY_PASSWORD': '4321', 'LIBRARY': 'Boston Public Library',
-       'DOWNLOAD_DIRECTORY': '/tmp/books', 'LIBRARY_SEARCH_RESULT_INDEX': 0, 'LIBRARY_CARD_USAGE_OPTION_INDEX': 0}
+       '_DOWNLOAD_DIR': '/tmp/books', 'LIBRARY_SEARCH_RESULT_INDEX': 0, 'LIBRARY_CARD_USAGE_OPTION_INDEX': 0}
 
 
 class Printed:

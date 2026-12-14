@@ -94,10 +94,11 @@ def parse_utc_stamp(stamp):
     return parsed.replace(tzinfo=timezone.utc)
 
 
-def resolve_recheck_days(cli_value=None, environ=None):
+def resolve_recheck_days(cli_value=None, environ=None, config=None):
     """Days to wait before searching again for a title the library does not carry.
 
-    ``--recheck-days`` wins, then ``LIBBY_RECHECK_DAYS``, then 30.
+    ``--recheck-days`` wins, then the ``LIBBY_RECHECK_DAYS`` environment variable, then the
+    ``LIBBY_RECHECK_DAYS`` key in libby_config.json, then 30.
     """
     if cli_value is not None and str(cli_value).strip() != '':
         raw = cli_value
@@ -107,6 +108,9 @@ def resolve_recheck_days(cli_value=None, environ=None):
         raw = env.get('LIBBY_RECHECK_DAYS', '')
         source = 'LIBBY_RECHECK_DAYS'
         if not str(raw).strip():
+            raw = (config or {}).get('LIBBY_RECHECK_DAYS', '')
+            source = 'LIBBY_RECHECK_DAYS in libby_config.json'
+        if raw is None or not str(raw).strip():
             return DEFAULT_RECHECK_DAYS
     try:
         days = int(raw)
@@ -495,7 +499,7 @@ def sync_config_problems(config):
         'Run python libby_download.py once interactively so libby_config.json '
         'saves this, then rerun --sync.'
     )
-    for field in ('LIBRARY_CARD_NUMBER', 'LIBBY_PASSWORD', 'LIBRARY', 'DOWNLOAD_DIRECTORY'):
+    for field in ('LIBRARY_CARD_NUMBER', 'LIBBY_PASSWORD', 'LIBRARY'):
         if not (config or {}).get(field):
             problems.append(f'{field} is missing. {saved_once}')
     if 'LIBRARY_SEARCH_RESULT_INDEX' not in (config or {}):
@@ -590,7 +594,7 @@ def _download_loan_once(page, title, author, opened_from_borrow_success=False, m
     On the post-borrow success page, pass opened_from_borrow_success=True.
     Series metadata is skipped in that case, same as the interactive path.
     """
-    base = ld.config['DOWNLOAD_DIRECTORY']
+    base = ld.config['_DOWNLOAD_DIR']
     selected_title = title
     selected_author = author
     selected_tile = None
@@ -635,7 +639,7 @@ def _download_loan_once(page, title, author, opened_from_borrow_success=False, m
     print(f"Download directory for this book: {book_dir}")
     os.makedirs(book_dir, exist_ok=True)
     download_cover_image(title_metadata.get('cover_url'), book_dir)
-    ld.config['DOWNLOAD_DIRECTORY'] = book_dir
+    ld.config['_DOWNLOAD_DIR'] = book_dir
     parts = 0
     ld.reset_download_state()
     ld.last_download_status['player_ready'] = False
@@ -655,7 +659,7 @@ def _download_loan_once(page, title, author, opened_from_borrow_success=False, m
             page, book_dir, title_metadata, selected_title, selected_author,
         )
     finally:
-        ld.config['DOWNLOAD_DIRECTORY'] = base
+        ld.config['_DOWNLOAD_DIR'] = base
     ok, detail = verify_book_parts(book_dir)
     status = getattr(ld, 'last_download_status', {}) or {}
     if ok and not status.get('player_ready'):
@@ -897,7 +901,7 @@ def fetch_libby_history(page, wait_s=180, scrolls=40, sleep=time.sleep):
 def build_sync_context(page, state, state_path, config=None, ledger_path=None, fetch_history=True):
     """Load the ledger, scan existing book folders, merge both into the state, read the Timeline."""
     config = config if config is not None else (getattr(ld, 'config', None) or {})
-    root = config.get('DOWNLOAD_DIRECTORY') or ''
+    root = config.get('_DOWNLOAD_DIR') or ''
     ledger_path = ledger_path or led.resolve_ledger_path(root, config)
     ledger = led.load_ledger(ledger_path)
     roots = led.existing_book_roots(root, config)
@@ -1730,7 +1734,7 @@ def record_cli_download(title, author, download, media_id, returned, state_path=
         _atomic_write_state(state, path)
     try:
         cfg = getattr(ld, 'config', None) or {}
-        root = cfg.get('DOWNLOAD_DIRECTORY') or ''
+        root = cfg.get('_DOWNLOAD_DIR') or ''
         if root or led.CLI_OVERRIDE['path']:
             led.record_book(led.resolve_ledger_path(root, cfg), record['title'], record['author'],
                             led.SOURCE_CLI, media_ids=[media_id] if media_id else [],

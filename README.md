@@ -81,29 +81,25 @@ Edit `libby_config.json` and replace every placeholder. `chmod 600` keeps it rea
 | `BROWSER_CHANNEL` | `auto` (default), `chrome`, `chromium`, or another Playwright channel. See "Which browser". The environment variable `LIBBY_BROWSER_CHANNEL` overrides it. |
 | `LIBRARY_SEARCH_RESULT_INDEX` | Which search hit to use when a run asks. `0` is the first. |
 | `LIBRARY_CARD_USAGE_OPTION_INDEX` | Which "Where do you use your library card?" choice to click. `0` is the first. An interactive run can record this for you. |
-| `DOWNLOAD_DIRECTORY` | Fallback download folder. |
-| `AUDIOBOOKS_ROOT` | Folder where downloaded audiobooks are saved. Example: `/mnt/nas/audiobooks`. |
+| `AUDIOBOOKS_ROOT` | Folder where downloaded audiobooks are saved. Example: `/mnt/nas/audiobooks`. Interactive first-run setup asks for it and saves it here. If nothing sets it, `./Libby_Audiobook_Downloads` is used. |
 | `GOODREADS_USER_ID` | The number in `https://www.goodreads.com/user/show/<id>`. A profile URL is also accepted. |
 | `GOODREADS_SHELF` | Shelf name. Default `to-read`. |
-| `GOODREADS_METHOD` | `widget` (the method that works) or `rss` (retired; a live fetch reports the 404). |
-| `LIBBY_RECHECK_DAYS` | Days before a title the library does not carry is searched again. Default 30. |
+| `LIBBY_RECHECK_DAYS` | Days before a title the library does not carry is searched again. Default 30. The `--recheck-days` flag and the `LIBBY_RECHECK_DAYS` environment variable override it. |
 | `LIBBY_EDITION_OVERRIDES` | Fallback map of a title key (title and author joined with a vertical bar, or the title alone) to an OverDrive media id. The book's own record in the sync state is used first. |
 | `LIBBY_HOLD_LIMIT` / `LIBBY_LOAN_LIMIT` | Account caps. Default 10. |
 | `LIBBY_RESERVE_HOLDS` / `LIBBY_RESERVE_LOANS` | Slots left unused. Default 1 each. |
-| `LIBBY_LEDGER_FILE` | Path to the finished-book ledger. Empty uses `.libby-downloaded.json` in the output root. |
+| `LIBBY_LEDGER_FILE` | Path to the finished-book ledger. Empty uses `.libby-downloaded.json` in the output root. The `--ledger PATH` flag overrides it for one run. |
 | `LIBBY_EXISTING_BOOK_ROOTS` | Extra folders of books you already have. A complete folder there counts as finished. |
 | `LIBBY_HISTORY_CHECK` | Read Libby's Timeline before a new borrow or hold. `true` by default. Set `false` to skip it. |
 
 Download folder precedence:
 
-1. `--audiobooks-root`
-2. `LIBBY_AUDIOBOOKS_ROOT`
-3. `LIBBY_DOWNLOAD_DIRECTORY`
-4. `AUDIOBOOKS_ROOT` in `libby_config.json`
-5. `DOWNLOAD_DIRECTORY` in `libby_config.json`
-6. `./Libby_Audiobook_Downloads` when none of those are set
+1. `--audiobooks-root` (this run only)
+2. `LIBBY_AUDIOBOOKS_ROOT` (environment)
+3. `AUDIOBOOKS_ROOT` in `libby_config.json`
+4. `./Libby_Audiobook_Downloads` when none of those are set
 
-A command-line or environment override is not written back over a saved `DOWNLOAD_DIRECTORY`.
+A flag or environment override is used for that run only. It is never written into `libby_config.json`. Configs from older versions that use other names for this folder keep working without changes.
 
 Script settings (display, virtualenv, sleeps, the copy hook) live in the environment or in `scripts/libby-sync.env`. The three that decide where things go:
 
@@ -311,7 +307,7 @@ LIBBY_PUSH_HOST=nas-host
 LIBBY_PUSH_DEST=/mnt/nas/audiobooks
 ```
 
-`LIBBY_PUSH_SOURCE` defaults to `AUDIOBOOKS_ROOT` or `DOWNLOAD_DIRECTORY` from `libby_config.json`. During the sleep between passes the loop runs the copy again every `LIBBY_PUSH_INTERVAL` seconds (default 120) so a book that failed to copy is retried without a second service. A folder is marked in `pushed_books.txt` only after the destination listing matches.
+`LIBBY_PUSH_SOURCE` defaults to the audiobooks folder (`LIBBY_AUDIOBOOKS_ROOT` or `AUDIOBOOKS_ROOT`). During the sleep between passes the loop runs the copy again every `LIBBY_PUSH_INTERVAL` seconds (default 120) so a book that failed to copy is retried without a second service. A folder is marked in `pushed_books.txt` only after the destination listing matches.
 
 ## Troubleshooting
 
@@ -325,7 +321,7 @@ LIBBY_PUSH_DEST=/mnt/nas/audiobooks
 * **Every title fails at search.** The search URL must contain the library key. A spinner or a missing results list is a retry, not "not owned."
 * **Goodreads exits 3 or 4.** The shelf and the profile have to be public. Run `--list-goodreads` again; a short harvest is safe to repeat.
 * **Holds or loans are not placed near the cap.** One hold slot and one loan slot are left free on purpose (`LIBBY_RESERVE_HOLDS`, `LIBBY_RESERVE_LOANS`).
-* **Chrome opens where you can see it.** `HEADLESS_MODE` in `libby_download.py` stays false. On a server, that window is on the Xvfb display, not on your laptop.
+* **Chrome opens where you can see it.** The browser is only headless when you pass `--headless` to interactive or `--title` mode. A sync pass is always headed. On a server, that window is on the Xvfb display, not on your laptop.
 * **Selectors.** Libby changes its pages. Search, hold, borrow, and return controls are marked `LIVE TEST` in `libby_download.py`.
 
 ## License

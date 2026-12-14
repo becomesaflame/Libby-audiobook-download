@@ -8,7 +8,6 @@ from goodreads_shelf import (
     format_shelf_report,
     goodreads_settings_from_config,
     normalize_goodreads_user_id,
-    parse_goodreads_rss,
     parse_goodreads_shelf_count,
     parse_goodreads_widget,
     fetch_goodreads_shelf,
@@ -54,7 +53,6 @@ def _widget_js(books, widget_id='t'):
 class TestSettings(unittest.TestCase):
     def test_defaults(self):
         settings = goodreads_settings_from_config({})
-        self.assertEqual(settings['method'], 'widget')
         self.assertEqual(settings['shelf'], 'to-read')
         self.assertEqual(settings['user_id'], '')
 
@@ -62,29 +60,14 @@ class TestSettings(unittest.TestCase):
         settings = goodreads_settings_from_config({
             'GOODREADS_USER_ID': 'https://www.goodreads.com/user/show/42-example',
             'GOODREADS_SHELF': 'to-read',
-            'GOODREADS_METHOD': 'RSS',
+            'GOODREADS_METHOD': 'RSS',  # retired setting from older configs: ignored
         })
         self.assertEqual(settings['user_id'], '42')
-        self.assertEqual(settings['method'], 'rss')
+        self.assertEqual(sorted(settings), ['shelf', 'user_id'])
 
     def test_rejects_non_numeric_id(self):
         with self.assertRaises(GoodreadsFeedError):
             normalize_goodreads_user_id('not-a-user')
-
-
-class TestRssFixture(unittest.TestCase):
-    def test_parses_title_and_author(self):
-        books = parse_goodreads_rss(_read('goodreads_to_read.rss'))
-        self.assertEqual(len(books), 2)
-        self.assertEqual(books[0]['title'], 'The Left Hand of Darkness')
-        self.assertEqual(books[0]['author'], 'Ursula K. Le Guin')
-        self.assertEqual(books[0]['book_id'], '18423')
-        self.assertEqual(books[1]['title'], 'Dune')
-        self.assertEqual(books[1]['author'], 'Frank Herbert')
-
-    def test_html_is_not_a_feed(self):
-        with self.assertRaises(GoodreadsFeedError):
-            parse_goodreads_rss('<!DOCTYPE html><html><title>Page not found</title></html>')
 
 
 class TestWidgetFixture(unittest.TestCase):
@@ -167,45 +150,6 @@ class TestHarvest(unittest.TestCase):
         result = fetch_goodreads_shelf('7', get=get, pause_seconds=0, max_requests=2)
         self.assertFalse(result['complete'])
         self.assertEqual(len(result['books']), 1)
-
-    def test_rss_404_explains_the_widget_fallback(self):
-        def get(url):
-            return 404, '<!DOCTYPE html><html><title>Page not found</title></html>'
-
-        with self.assertRaises(GoodreadsFeedError) as caught:
-            fetch_goodreads_shelf('42', method='rss', get=get, pause_seconds=0)
-        self.assertIn('widget', str(caught.exception))
-        self.assertIn('2020', str(caught.exception))
-
-    def test_rss_pagination_with_fixture_pages(self):
-        page_one = _read('goodreads_to_read.rss')
-        page_two = """<?xml version="1.0" encoding="UTF-8"?>
-        <rss version="2.0"><channel>
-          <item><title>Kindred</title><author_name>Octavia E. Butler</author_name><book_id>60931</book_id></item>
-        </channel></rss>"""
-        # Force a full page so the client asks for page 2. Pad the fixture.
-        items = []
-        for i in range(98):
-            items.append(
-                f'<item><title>Extra {i}</title><author_name>Author {i}</author_name>'
-                f'<book_id>{1000 + i}</book_id></item>'
-            )
-        split_at = page_one.rfind('</channel>')
-        page_one_full = page_one[:split_at] + ''.join(items) + page_one[split_at:]
-
-        def get(url):
-            # Match the page query param, not the "page" inside per_page=100.
-            if 'page=2&' in url or url.endswith('page=2'):
-                return 200, page_two
-            if 'page=1&' in url or url.endswith('page=1'):
-                return 200, page_one_full
-            return 200, '<rss version="2.0"><channel></channel></rss>'
-
-        result = fetch_goodreads_shelf('42', method='rss', get=get, pause_seconds=0)
-        titles = [book['title'] for book in result['books']]
-        self.assertIn('The Left Hand of Darkness', titles)
-        self.assertIn('Kindred', titles)
-        self.assertTrue(result['complete'])
 
     def test_missing_user_id(self):
         with self.assertRaises(GoodreadsFeedError):
