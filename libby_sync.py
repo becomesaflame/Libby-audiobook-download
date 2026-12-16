@@ -62,6 +62,7 @@ from libby_download import (
 
 
 SYNC_STATE_FILE = 'libby_sync_state.json'
+CARD_LIMITS_SECTION = 'card_limits'  # last known hold limit/count per Libby card
 PART_FILE_RE = re.compile(r'^Part_(\d+)\.mp3$', re.IGNORECASE)
 DEFAULT_RECHECK_DAYS = 30
 # After this many downloads that never verified, automatic mode stops borrowing the book
@@ -295,6 +296,22 @@ def _atomic_write_state(state, path):
         json.dump(payload, handle, indent=2)
         handle.write('\n')
     os.replace(temporary, path)
+
+
+def remember_card_limits(state, state_path, learned):
+    """Save the card hold limits read from Libby in the state file."""
+    section = state.get(CARD_LIMITS_SECTION)
+    section = dict(section) if isinstance(section, dict) else {}
+    stamp = datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+    for key, info in learned.items():
+        section[key] = {'library': info.get('library'), 'limit': info.get('limit'),
+                        'residency': info.get('residency'),
+                        'holds': info.get('holds'), 'read_at': stamp}
+    state[CARD_LIMITS_SECTION] = section
+    try:
+        save_sync_state(state, state_path)
+    except Exception as exc:
+        print(f"  Could not save the card hold limits: {exc}")
 
 
 def save_sync_state(state, path=None):
@@ -1256,11 +1273,14 @@ def _sync_one_book_claimed(page, title, author, state, state_path, summary,
         if hold_counts is not None:
             print(f"  Holds on shelf: {hold_counts[0]} of {hold_limit} ({hold_reserve} kept free).")
 
-        def hold_guard():
-            fresh = shelf_hold_counts(page)
-            if fresh is None:
-                return True  # the hold sheet's own count is checked before confirming
-            return fresh[0] < hold_limit - hold_reserve
+        # Read once, here on the shelf. The guard is called later from the search
+        # page, where the shelf is not rendered and a fresh read counts 0 holds.
+        hold_guard = ld.HoldBudget(
+            hold_counts[0] if hold_counts is not None else None, hold_limit, hold_reserve,
+        )
+        learned = ld.ensure_card_hold_limits(page, hold_counts[0] if hold_counts is not None else None)
+        if learned and not led.is_read_only():
+            remember_card_limits(state, state_path, learned)
 
         holds_full = hold_counts is not None and hold_counts[0] >= hold_limit - hold_reserve
 
@@ -1538,6 +1558,15 @@ def _sync_one_book_claimed(page, title, author, state, state_path, summary,
             state, key, result.get('title') or title, result.get('author') or author,
             result.get('detail') or 'loan slot reserved', state_path, summary,
             reason='loan slot reserved',
+        )
+        return
+    if status == ld.HOLD_LIMIT_REFUSED:
+        if multi_ids:
+            _track_edition_holds(state, key, title, author, multi_ids)
+        _record_deferred(
+            state, key, result.get('title') or title, result.get('author') or author,
+            'Libby refused the hold: holds limit reached', state_path, summary,
+            reason='holds limit reached',
         )
         return
     if status == HOLD_DEFERRED_HOLDS:
@@ -1873,6 +1902,9 @@ def _sync_goodreads_to_libby(page, state_path=None, recheck_days=DEFAULT_RECHECK
         books = books[:limit]
     state = load_sync_state(state_path)
     ld.set_book_editions(state['editions'])
+    # Card hold limits learned in earlier passes, used when Libby's card data
+    # cannot be read this pass.
+    ld.begin_hold_pass(state.get(CARD_LIMITS_SECTION) if isinstance(state.get(CARD_LIMITS_SECTION), dict) else {})
     set_context(build_sync_context(page, state, state_path, active, ledger_path=ledger_path))
     summary = {
         'skip_done': 0,

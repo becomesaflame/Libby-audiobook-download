@@ -657,6 +657,10 @@ class TestSyncHoldReserve(unittest.TestCase):
 
     def _run(self, holds_on_shelf, place_result=None, loans=0):
         page = ShelfCountPage(holds_on_shelf)
+        # The card limits were read from Libby this pass (limit 15 here).
+        ld.HOLD_CARD_STATE.update(attempted=True, read_ok=True, home='bpl', last_known={}, cards={
+            'bpl': {'library': 'Boston Public Library', 'key': 'bpl', 'residency': 'home',
+                    'holds': holds_on_shelf, 'limit': 15, 'titles': []}})
 
         def place(page, title, author='', allow_borrow=True, hold_guard=None):
             self.guard_allowed = hold_guard() if hold_guard else None

@@ -1533,6 +1533,7 @@ _LOAN_COUNT_RE = re.compile(r'(\d+)\s+of\s+(\d+)\s+loans', re.IGNORECASE)
 _HOLD_COUNT_RE = re.compile(r'(\d+)\s+of\s+(\d+)\s+holds', re.IGNORECASE)
 DEFAULT_HOLD_LIMIT = 10
 CIRC_HOLD_RESERVED = 'hold_reserved'
+CIRC_HOLDS_LIMIT = 'holds_limit'
 
 
 def parse_loan_counts(text):
@@ -1620,6 +1621,382 @@ def shelf_hold_counts(page):
     except Exception:
         pass
     return count, limit
+
+
+# What earlier hold sheets in this process showed: the card's own hold limit and
+# whether Libby refused a hold because the holds limit was reached.
+HOLD_PASS_MEMORY = {'card_limit': None, 'limit_reached': False}
+
+# Hold limits and counts read from Libby's own card data before the first hold
+# of a pass (see read_card_hold_limits). 'cards' maps a card key to
+# {'library', 'key', 'residency', 'holds', 'limit', 'titles'}; 'home' is the key
+# of the signed-in library's own card. 'attempted' is reset by begin_hold_pass.
+HOLD_CARD_STATE = {'attempted': False, 'read_ok': False, 'cards': {}, 'home': None, 'last_known': {}}
+
+
+def begin_hold_pass(last_known=None):
+    """Start a pass: forget this process's earlier card reads, keep the saved limits."""
+    HOLD_PASS_MEMORY.update(card_limit=None, limit_reached=False)
+    HOLD_CARD_STATE.update(attempted=False, read_ok=False, cards={}, home=None,
+                           last_known=dict(last_known or {}))
+
+
+def _card_key(library_name, library_key=None):
+    return (library_key or library_name or '').strip().lower()
+
+
+# Reads Libby's in-page patron data. Read-only: nothing is clicked or changed.
+_CARD_DATA_JS = r'''() => {
+  const out = {cards: [], holds: [], loans: [], library: null};
+  try {
+    const P = window.APP && APP.patron;
+    if (!P || !P.cards) return {error: 'no patron data'};
+    try { out.library = APP.library && APP.library.key(); } catch (e) {}
+    const num = (v) => (typeof v === 'number' && isFinite(v)) ? v : null;
+    const titleOf = (h) => {
+      try {
+        const t = h.title;
+        if (typeof t === 'string') return t;
+        if (t && typeof t.originalTitle === 'string') return t.originalTitle;
+        const ct = h.collation && h.collation.title;
+        if (ct && typeof ct.originalTitle === 'string') return ct.originalTitle;
+        return null;
+      } catch (e) { return null; }
+    };
+    for (const c of P.cards.all || []) {
+      let residency = null, library = null, key = null, holds = [], loans = 0;
+      try { residency = c.residency(); } catch (e) {}
+      try { library = c.library.safeName(); key = c.library.key(); } catch (e) {}
+      try { holds = c.holds().map(titleOf); } catch (e) { holds = null; }
+      try { loans = c.loans().length; } catch (e) { loans = null; }
+      out.cards.push({residency, library, key,
+        count: num(c.counts && c.counts.hold), limit: num(c.limits && c.limits.hold),
+        loan_count: num(c.counts && c.counts.loan), loan_limit: num(c.limits && c.limits.loan),
+        titles: holds, loans: loans});
+    }
+    for (const h of (P.holds && P.holds.all) || []) {
+      let library = null, residency = null;
+      try { library = h.card.library.safeName(); residency = h.card.residency(); } catch (e) {}
+      out.holds.push({title: titleOf(h), library, residency});
+    }
+  } catch (e) { out.error = String(e); }
+  return out;
+}'''
+
+
+def read_card_hold_limits(page):
+    """Read every card's hold count and limit from Libby's in-page data. Read-only.
+
+    Returns {'cards': {card_key: {...}}, 'home': card_key} or None when the data
+    is not available or has no usable home card.
+    """
+    try:
+        data = page.evaluate(_CARD_DATA_JS)
+    except Exception as exc:
+        if is_closed_target_error(exc):
+            raise
+        return None
+    if not isinstance(data, dict) or data.get('error') or not data.get('cards'):
+        return None
+    cards = {}
+    home = None
+    library_key = (data.get('library') or current_library_key() or '').strip().lower()
+    for c in data['cards']:
+        key = _card_key(c.get('library'), c.get('key'))
+        if not key:
+            continue
+        titles = c.get('titles')
+        count = c.get('count')
+        if count is None and isinstance(titles, list):
+            count = len(titles)
+        cards[key] = {
+            'library': c.get('library'), 'key': c.get('key'), 'residency': c.get('residency'),
+            'holds': count, 'limit': c.get('limit'), 'titles': titles or [],
+        }
+        if c.get('residency') == 'home' and (not library_key or (c.get('key') or '').lower() == library_key):
+            home = key
+    if home is None:
+        homes = [k for k, c in cards.items() if c['residency'] == 'home']
+        if len(homes) == 1:
+            home = homes[0]
+    if home is None:
+        return None
+    return {'cards': cards, 'home': home}
+
+
+def ensure_card_hold_limits(page, shelf_holds=None):
+    """Before the first hold of a pass, learn the cards' hold limits and counts. Read-only.
+
+    ``shelf_holds`` is the shelf nav hold count. Returns the learned card limits
+    for saving ({card key: limit}), or None.
+    """
+    if HOLD_CARD_STATE['attempted']:
+        return None
+    HOLD_CARD_STATE['attempted'] = True
+    result = read_card_hold_limits(page)
+    if not result:
+        print("  Card hold limits could not be read from Libby; using the last known limits.")
+        return None
+    cards, home = result['cards'], result['home']
+    home_card = cards[home]
+    if home_card['limit'] is None:
+        print("  The card's hold limit could not be read from Libby; using the last known limits.")
+        HOLD_CARD_STATE.update(cards=cards, home=home)
+        return None
+    HOLD_CARD_STATE.update(cards=cards, home=home, read_ok=True)
+    HOLD_PASS_MEMORY['card_limit'] = home_card['limit']
+    parts = [f"{c['library']}: {c['holds']} of {c['limit']} holds"
+             for k, c in cards.items() if k == home or c['residency'] == 'visitor']
+    print("  Card hold limits read from Libby: " + "; ".join(parts) + ".")
+    if shelf_holds is not None and home_card['holds'] is not None and shelf_holds != home_card['holds']:
+        print(f"  Shelf hold count {shelf_holds} differs from the card's own hold count {home_card['holds']}.")
+    learned = {}
+    for k, c in cards.items():
+        if c['limit'] is not None and (k == home or c['residency'] == 'visitor'):
+            learned[k] = {'library': c['library'], 'limit': c['limit'], 'holds': c['holds'],
+                          'residency': 'home' if k == home else 'visitor'}
+    return learned
+
+
+def _norm_library(name):
+    return re.sub(r'[^a-z0-9]+', ' ', (name or '').lower()).strip()
+
+
+def hold_screen_partner(page):
+    """(is_partner, partner library name or None) for the open hold screen."""
+    try:
+        text = normalize_text(page.locator('body').inner_text(timeout=2000))
+    except Exception:
+        return False, None
+    m = re.search(r'This title is at (.+?)\s*\.\s*You can request it with',
+                  text, re.I)
+    if m:
+        return True, m.group(1).strip()
+    if re.search(r'provided in partnership with', text, re.I):
+        m = re.search(r'Placing a hold\s+.*?\s+(?:Loading…\s+)?Back\s+(.+?)\s+Access to this title is provided in partnership',
+                      text, re.I)
+        return True, (m.group(1).strip() if m else None)
+    try:
+        if page.locator('.interview-path-partner-card').count():
+            return True, None
+    except Exception:
+        pass
+    return False, None
+
+
+class HoldBudget:
+    """Hold-slot budget for automatic holds.
+
+    Before the first hold of a pass, Libby's card data is read (read-only) so the
+    home card's hold limit and count, and each partner-library visitor card's own
+    limit and count, are known. A hold on the home card is allowed only while its
+    count is below limit - reserve. A partner-library hold is judged by that
+    partner card's own count and limit, not by the home card's.
+
+    When the card data could not be read, the last known limit (saved in the
+    state file) is used, and no hold is placed once the count is at or above
+    that limit - 1. An unknown count or limit never allows a hold.
+    """
+
+    def __init__(self, count, limit, reserve=1):
+        self.shelf_count = count
+        self.config_limit = limit
+        self.reserve = reserve
+        self.count = count
+        self.limit = limit
+        self.pending = None  # ('home', None) or ('partner', name) for the hold being placed
+        self.already_held = False
+        self.limit_reached = bool(HOLD_PASS_MEMORY['limit_reached'])
+        card_limit = HOLD_PASS_MEMORY['card_limit']
+        if card_limit:
+            self.limit = card_limit if self.limit is None else min(self.limit, card_limit)
+
+    def __call__(self):
+        return self.allows()
+
+    # -- card data -------------------------------------------------------
+    def _home_card(self):
+        if HOLD_CARD_STATE['read_ok'] and HOLD_CARD_STATE['home']:
+            return HOLD_CARD_STATE['cards'].get(HOLD_CARD_STATE['home'])
+        return None
+
+    def _partner_card(self, name):
+        cards = HOLD_CARD_STATE['cards'] if HOLD_CARD_STATE['read_ok'] else {}
+        want = _norm_library(name)
+        if not want:
+            return None, None
+        for key, c in cards.items():
+            if c.get('residency') == 'visitor' and _norm_library(c.get('library')) == want:
+                return key, c
+        for key, c in cards.items():
+            if c.get('residency') == 'visitor' and (want in _norm_library(c.get('library'))
+                                                    or _norm_library(c.get('library')) in want):
+                return key, c
+        return None, None
+
+    def _last_known(self, key):
+        value = (HOLD_CARD_STATE['last_known'] or {}).get(key)
+        if isinstance(value, dict):
+            value = value.get('limit')
+        try:
+            value = int(value)
+        except (TypeError, ValueError):
+            return None
+        return value if value > 0 else None
+
+    def _home_count(self):
+        card = self._home_card()
+        if card is not None and card.get('holds') is not None:
+            # The card's own hold count. The shelf nav count has read high (16-17
+            # while the card had 10) after partner-library holds.
+            return card['holds']
+        return self.shelf_count
+
+    def allows(self):
+        """Home-card decision (also used where the screen is not known yet)."""
+        if self.limit_reached:
+            print("  Libby reported the holds limit is reached earlier in this pass; not placing a hold.")
+            return False
+        card = self._home_card()
+        count = self._home_count()
+        if card is not None:
+            limit = card['limit']
+            if self.config_limit is not None:
+                limit = min(limit, self.config_limit)
+            if HOLD_PASS_MEMORY['card_limit']:
+                limit = min(limit, HOLD_PASS_MEMORY['card_limit'])
+            if count is None:
+                print("  Hold count could not be read; not placing a hold.")
+                return False
+            if count >= limit - self.reserve:
+                print(f"  Holds on the card: {count} of {limit} ({self.reserve} kept free); not placing a hold.")
+                return False
+            return True
+        # Card data not read: fall back to the last known card limit.
+        last = self._last_known(HOLD_CARD_STATE['home'] or _card_key(None, current_library_key()))
+        if last is None:
+            saved_home = [k for k, v in (HOLD_CARD_STATE['last_known'] or {}).items()
+                          if isinstance(v, dict) and v.get('residency') == 'home']
+            if len(saved_home) == 1:
+                last = self._last_known(saved_home[0])
+        if last is None and HOLD_PASS_MEMORY['card_limit']:
+            last = HOLD_PASS_MEMORY['card_limit']
+        if count is None or last is None:
+            print("  Card hold limit is not known (not read from Libby, none saved); not placing a hold.")
+            return False
+        limit = min(last, self.config_limit) if self.config_limit is not None else last
+        margin = max(self.reserve, 1)
+        if count >= limit - margin:
+            print(f"  Card hold limit not read this pass; holds {count}, last known limit {limit} "
+                  f"({margin} kept free); not placing a hold.")
+            return False
+        return True
+
+    def may_open_hold(self):
+        """Whether Place Hold may be clicked to open the hold screen.
+
+        Clicking Place Hold does not place a hold: the home card shows a confirm
+        button, and a partner-library title shows the partner "Checking" screen
+        or a partner hold sheet. Those are guarded before they are clicked
+        (check_screen), each by its own card's count and limit. So the click is
+        allowed, unless this title is already on the holds shelf.
+        """
+        if self.already_held:
+            print("  Already on the holds shelf; not clicking Place Hold again.")
+            return False
+        return True
+
+    def allows_quietly(self):
+        import io as _io
+        import contextlib as _ctx
+        with _ctx.redirect_stdout(_io.StringIO()):
+            return self.allows()
+
+    def allows_partner(self, name):
+        """Partner-library hold: judged by that partner card's own count and limit."""
+        key, card = self._partner_card(name)
+        if card is not None and card.get('limit') is not None and card.get('holds') is not None:
+            limit = card['limit']
+            if card['holds'] >= limit - self.reserve:
+                print(f"  Holds at {card['library']}: {card['holds']} of {limit} ({self.reserve} kept free); "
+                      "not placing a partner-library hold.")
+                return False
+            print(f"  Holds at {card['library']}: {card['holds']} of {limit} ({self.reserve} kept free).")
+            return True
+        label = name or 'the partner library'
+        last = self._last_known(key) if key else None
+        if last is None and name:
+            for k, v in (HOLD_CARD_STATE['last_known'] or {}).items():
+                lib = v.get('library') if isinstance(v, dict) else None
+                if _norm_library(lib) == _norm_library(name) or _norm_library(k) == _norm_library(name):
+                    last = self._last_known(k)
+        if last is None:
+            print(f"  Hold limit at {label} is not known; not placing a partner-library hold.")
+            return False
+        # Partner count unknown: count the partner holds seen on the shelf is not
+        # possible, so use the partner card count only when it was read.
+        if card is not None and card.get('holds') is not None and card['holds'] < last - max(self.reserve, 1):
+            return True
+        print(f"  Hold count at {label} is not known (last known limit {last}); not placing a partner-library hold.")
+        return False
+
+    def check_screen(self, page):
+        """Guard for the open hold screen (confirm button or partner Continue)."""
+        is_partner, name = hold_screen_partner(page)
+        if is_partner:
+            self.pending = ('partner', name)
+            return self.allows_partner(name)
+        self.pending = ('home', None)
+        return self.allows()
+
+    def note_placed(self, n=1):
+        if self.pending and self.pending[0] == 'partner':
+            key, card = self._partner_card(self.pending[1])
+            if card is not None and card.get('holds') is not None:
+                card['holds'] += n
+            self.pending = None
+            return
+        if self.count is not None:
+            self.count += n
+        card = self._home_card()
+        if card is not None and card.get('holds') is not None:
+            card['holds'] += n
+        self.pending = None
+
+    def note_card_counts(self, counts):
+        """Fold in the card's "N of M holds" from a hold sheet."""
+        if not counts:
+            return
+        used, limit = counts
+        if limit:
+            HOLD_PASS_MEMORY['card_limit'] = limit
+        if limit:
+            self.limit = limit if self.limit is None else min(self.limit, limit)
+        if self.count is None or used > self.count:
+            self.count = used
+        card = self._home_card()
+        if card is not None and used is not None and (card.get('holds') is None or used > card['holds']):
+            card['holds'] = used
+
+    def note_limit_reached(self):
+        if self.pending and self.pending[0] == 'partner':
+            key, card = self._partner_card(self.pending[1])
+            if card is not None and card.get('limit') is not None:
+                card['holds'] = card['limit']
+            self.pending = None
+            return
+        self.limit_reached = True
+        HOLD_PASS_MEMORY['limit_reached'] = True
+
+
+def circ_holds_limit_reached(page):
+
+    """True when Libby says the card is at its holds limit."""
+    try:
+        text = normalize_text(page.locator('body').inner_text(timeout=2000)).lower()
+    except Exception:
+        return False
+    return 'reached your holds limit' in text or 'holds limit for this card' in text
 
 
 def circ_hold_counts(page):
@@ -1733,9 +2110,16 @@ def _confirm_circ_action(page, verb, loan_limit=None, max_continue=3, max_try_ag
                               f"{reserve} kept free); not borrowing.")
                         return CIRC_LOAN_CAP
                 if verb == 'hold' and hold_guard is not None:
-                    counts = circ_hold_counts(page)
+                    is_partner, _partner_name = hold_screen_partner(page) if isinstance(hold_guard, HoldBudget) else (False, None)
+                    counts = None if is_partner else circ_hold_counts(page)
                     if counts:
                         print(f"  Holds on the card: {counts[0]} of {counts[1]}.")
+                    if isinstance(hold_guard, HoldBudget):
+                        hold_guard.note_card_counts(counts)
+                        if not hold_guard.check_screen(page):
+                            print("  Placing this hold would use the reserved hold slot; not placing it.")
+                            return CIRC_HOLD_RESERVED
+                    elif counts:
                         if counts[0] >= counts[1] - reserve_holds_from_config():
                             print("  Placing this hold would use the reserved hold slot; not placing it.")
                             return CIRC_HOLD_RESERVED
@@ -1749,6 +2133,13 @@ def _confirm_circ_action(page, verb, loan_limit=None, max_continue=3, max_try_ag
                 raise
         partner = _first_visible(page, PARTNER_CONTINUE_SELECTORS)
         if partner is not None and continues < max_continue:
+            if verb == 'hold' and isinstance(hold_guard, HoldBudget):
+                # Continue on the partner "Checking" screen is what places a
+                # partner-library hold, so it gets the same guard, judged by
+                # that partner card's own count and limit.
+                if not hold_guard.check_screen(page):
+                    print("  Not clicking Continue: the partner-library hold slot is reserved or unknown.")
+                    return CIRC_HOLD_RESERVED
             continues += 1
             print(f"  Partner-library 'Checking' screen; clicking Continue ({continues}).")
             try:
@@ -1760,6 +2151,13 @@ def _confirm_circ_action(page, verb, loan_limit=None, max_continue=3, max_try_ag
             _settle(page)
             deadline = time.time() + PLAYWRIGHT_TIMEOUT_MS / 1000.0
             continue
+        if verb == 'hold' and isinstance(hold_guard, HoldBudget) and hold_guard.pending is None:
+            hold_guard.pending = ('partner', hold_screen_partner(page)[1]) if hold_screen_partner(page)[0] else ('home', None)
+        if verb == 'hold' and circ_holds_limit_reached(page):
+            print("  Libby refused the hold: the card has reached its holds limit. Not retrying.")
+            if isinstance(hold_guard, HoldBudget):
+                hold_guard.note_limit_reached()
+            return CIRC_HOLDS_LIMIT
         try_again = _first_visible(page, CIRC_TRY_AGAIN_SELECTORS)
         if try_again is not None and retries < max_try_again:
             retries += 1
@@ -1792,7 +2190,7 @@ def circ_setup_in_progress(page):
     return 'setting up your access' in text
 
 
-def retry_after_circ_error(page, verb, attempts_left):
+def retry_after_circ_error(page, verb, attempts_left, hold_guard=None):
     """On Libby's error screen, click Try Again and confirm again. True when retried."""
     if attempts_left <= 0 or not circ_error_visible(page):
         return False
@@ -1807,8 +2205,7 @@ def retry_after_circ_error(page, verb, attempts_left):
             raise
         return False
     _settle(page)
-    _confirm_circ_action(page, verb)
-    return True
+    return _confirm_circ_action(page, verb, hold_guard=hold_guard)
 
 
 # A search page is not readable until the spinner is gone and a results
@@ -2869,14 +3266,35 @@ def place_audiobook_hold(page, title, author='', allow_borrow=True, hold_guard=N
     return _place_hold_on_tile(page, click_scope, tile, matched_title, matched_author, hold_guard)
 
 
+def tile_on_holds_shelf(tile):
+    """True when the search tile says "On your holds shelf." (already held, e.g. at a partner library)."""
+    if tile is None:
+        return False
+    try:
+        return 'on your holds shelf' in normalize_text(tile.inner_text(timeout=2000) or '').lower()
+    except Exception:
+        return False
+
+
+def _may_open_hold(hold_guard):
+    check = getattr(hold_guard, 'may_open_hold', None)
+    return check() if callable(check) else hold_guard()
+
+
 def _place_hold_on_tile(page, click_scope, tile, matched_title, matched_author, hold_guard=None):
     """Click Place Hold in click_scope (a result tile or the title page) and confirm it.
 
     Checks hold_guard first and again on the hold sheet. Returns a hold_result
     with placed, deferred_hold_reserved, or failed.
     """
-    if hold_guard is not None and not hold_guard():
-        print(f"  Not placing a hold on '{matched_title}': it would use the reserved hold slot.")
+    if isinstance(hold_guard, HoldBudget):
+        hold_guard.already_held = tile_on_holds_shelf(tile)
+        hold_guard.pending = None
+    if isinstance(hold_guard, HoldBudget) and hold_guard.already_held:
+        _may_open_hold(hold_guard)
+        return hold_result(HOLD_ALREADY_ON_HOLD, matched_title, matched_author, 'On your holds shelf.')
+    if hold_guard is not None and not _may_open_hold(hold_guard):
+        print(f"  Not placing a hold on '{matched_title}': deferred by the hold guard.")
         return hold_result(HOLD_DEFERRED_HOLDS, matched_title, matched_author, 'hold slot reserved')
     print(f"Clicking Place Hold for '{matched_title}'...")
     if not _click_first_visible_selector(click_scope, LIBBY_PLACE_HOLD_SELECTORS):
@@ -2893,17 +3311,37 @@ def _place_hold_on_tile(page, click_scope, tile, matched_title, matched_author, 
     save_snapshot(page, "after_hold_confirm")
     if confirmed == CIRC_HOLD_RESERVED:
         return hold_result(HOLD_DEFERRED_HOLDS, matched_title, matched_author, 'hold slot reserved')
+    if confirmed == CIRC_HOLDS_LIMIT:
+        save_snapshot(page, "holds_limit_refused")
+        return hold_result(HOLD_LIMIT_REFUSED, matched_title, matched_author,
+                           "Libby refused the hold: the card has reached its holds limit.")
 
     wait_sec = min(30, PLAYWRIGHT_TIMEOUT_MS / 1000.0)
     deadline = time.time() + wait_sec
     retries_left = 2
     while time.time() < deadline:
-        if retry_after_circ_error(page, 'hold', retries_left):
+        if circ_holds_limit_reached(page):
+            print(f"  Libby refused the hold on '{matched_title}': the card has reached its holds limit.")
+            if isinstance(hold_guard, HoldBudget):
+                hold_guard.note_limit_reached()
+            save_snapshot(page, "holds_limit_refused")
+            return hold_result(HOLD_LIMIT_REFUSED, matched_title, matched_author,
+                               "Libby refused the hold: the card has reached its holds limit.")
+        retried = retry_after_circ_error(page, 'hold', retries_left, hold_guard=hold_guard)
+        if retried:
             retries_left -= 1
+            if retried == CIRC_HOLD_RESERVED:
+                return hold_result(HOLD_DEFERRED_HOLDS, matched_title, matched_author, 'hold slot reserved')
+            if retried == CIRC_HOLDS_LIMIT:
+                save_snapshot(page, "holds_limit_refused")
+                return hold_result(HOLD_LIMIT_REFUSED, matched_title, matched_author,
+                                   "Libby refused the hold: the card has reached its holds limit.")
             deadline = time.time() + wait_sec
             continue
         if _hold_placed_now(page, tile):
             print(f"Hold placed: '{matched_title}'.")
+            if isinstance(hold_guard, HoldBudget):
+                hold_guard.note_placed()
             return hold_result(HOLD_PLACED, matched_title, matched_author)
         time.sleep(0.5)
     print(f"Timed out waiting for the hold on '{matched_title}' to confirm.")
@@ -3269,6 +3707,7 @@ HOLD_UNKNOWN = 'unknown'
 HOLD_CAN_PLACE = 'can_place'
 HOLD_DEFERRED = 'deferred_loan_cap'
 HOLD_DEFERRED_HOLDS = 'deferred_hold_reserved'
+HOLD_LIMIT_REFUSED = 'holds_limit_refused'
 HOLD_MULTIPLE = 'multiple_editions'  # several editions match; see _handle_multiple_editions
 
 
@@ -3562,7 +4001,7 @@ def _handle_multiple_editions(page, title, author, editions, allow_borrow=True, 
             edition_log(f"'{title}': OverDrive {media_id} does not take a hold right now ({action}); skipping it.")
             summary['unholdable'].append(media_id)
             continue
-        if hold_guard is not None and not hold_guard():
+        if hold_guard is not None and not _may_open_hold(hold_guard):
             edition_log(f"'{title}': hold on OverDrive {media_id} deferred; it would use the reserved hold slot.")
             summary['deferred'].append(media_id)
             continue
