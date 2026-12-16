@@ -80,7 +80,7 @@ Edit `libby_config.json` and replace every placeholder. `chmod 600` keeps it rea
 | `LIBBY_LIBRARY_KEY` | The slug in `https://libbyapp.com/library/<key>`. Optional. When it is omitted, `--sync` reads it from the signed-in Libby page, then from `libby_sync_state.json`, then looks the library up on OverDrive by the `LIBRARY` name. If none of those yield a key, `--sync` stops (exit 2) and asks you to set this. A search URL is never built without a key. |
 | `BROWSER_CHANNEL` | `auto` (default), `chrome`, `chromium`, or another Playwright channel. See "Which browser". The environment variable `LIBBY_BROWSER_CHANNEL` overrides it. |
 | `LIBRARY_SEARCH_RESULT_INDEX` | Which search hit to use when a run asks. `0` is the first. |
-| `LIBRARY_CARD_USAGE_OPTION_INDEX` | Which "Where do you use your library card?" choice to click. `0` is the first. An interactive run can record this for you. |
+| `LIBRARY_CARD_USAGE_OPTION_INDEX` | Which "Where do you use your library card?" choice to click. `0` is the first. If Libby does not show that page, sign-in continues with the card number or PIN form, or goes to the shelf if already signed in. An interactive run can record this for you. |
 | `AUDIOBOOKS_ROOT` | Folder where downloaded audiobooks are saved. Example: `/mnt/nas/audiobooks`. Interactive first-run setup asks for it and saves it here. If nothing sets it, `./Libby_Audiobook_Downloads` is used. |
 | `GOODREADS_USER_ID` | The number in `https://www.goodreads.com/user/show/<id>`. A profile URL is also accepted. |
 | `GOODREADS_SHELF` | Shelf name. Default `to-read`. |

@@ -5388,6 +5388,135 @@ def download_playing_audiobook(page, book_download_dir, title_metadata, selected
     return part_count
 
 
+CARD_USAGE_PICKER_SELECTOR = '.auth-ils-list button'
+CARD_NUMBER_FIELD_SELECTOR = '#shibui-form-input-control-0002'
+PIN_FIELD_SELECTOR = '#shibui-form-input-control-0003'
+SHELF_NAV_SELECTOR = '#footer-nav-shelf'
+CARD_USAGE_DETECT_TIMEOUT_MS = 15000
+
+
+def _visible_now(page, selector):
+    """True when at least one element matching selector is visible right now."""
+    try:
+        loc = page.locator(selector)
+        count = loc.count()
+    except Exception:
+        return False
+    for i in range(min(count, 10)):
+        try:
+            if loc.nth(i).is_visible():
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def detect_card_usage_stage(page, timeout_ms=None, poll_s=0.5):
+    """Wait (up to timeout_ms) to see what Libby shows after "Sign In With My Card".
+
+    Returns:
+      'picker' - the "Where do you use your library card?" choices are showing;
+      'card'   - the card number form is showing (Libby skipped the picker);
+      'pin'    - the PIN form is showing;
+      'shelf'  - Libby is already signed in (the Shelf tab is showing);
+      'unknown'- none of these appeared before the timeout.
+    The caller continues with card sign-in for 'card', 'pin' and 'unknown'.
+    """
+    if timeout_ms is None:
+        timeout_ms = min(PLAYWRIGHT_TIMEOUT_MS, CARD_USAGE_DETECT_TIMEOUT_MS)
+    deadline = time.monotonic() + max(timeout_ms, 0) / 1000.0
+    while True:
+        if _visible_now(page, CARD_USAGE_PICKER_SELECTOR):
+            return 'picker'
+        if _visible_now(page, PIN_FIELD_SELECTOR):
+            return 'pin'
+        if _visible_now(page, CARD_NUMBER_FIELD_SELECTOR):
+            return 'card'
+        if _visible_now(page, SHELF_NAV_SELECTOR):
+            return 'shelf'
+        if time.monotonic() >= deadline:
+            return 'unknown'
+        time.sleep(poll_s)
+
+
+def choose_card_usage_option(page):
+    """Pick the saved (or interactively chosen) "Where do you use your library
+    card?" option. Returns False when the step fails."""
+    try:
+        # Get all library choice buttons
+        library_choice_buttons = page.locator(CARD_USAGE_PICKER_SELECTOR).all()
+        options_text = []
+        option_buttons = []
+        for i, button in enumerate(library_choice_buttons):
+            # inner_text() keeps line breaks between child elements (e.g. the
+            # option name and a "Recommended choice." badge); join them visibly.
+            text = button.inner_text().strip()
+            if text: # Only add non-empty text
+                text = ' — '.join(line.strip() for line in text.splitlines() if line.strip())
+                options_text.append(text)
+                option_buttons.append(button)
+
+        if not options_text:
+            print("No library card usage options found on the page.")
+            return False
+
+        # If the option index is not in config or invalid, list the options and prompt the user
+        if 'LIBRARY_CARD_USAGE_OPTION_INDEX' not in config or \
+           not (0 <= config['LIBRARY_CARD_USAGE_OPTION_INDEX'] < len(options_text)):
+            print("Where do you use your library card?")
+            for i, option in enumerate(options_text):
+                print(f"{i+1}. {option}")
+            while True:
+                try:
+                    choice = input("Enter the number of your choice: ")
+                    choice_index = int(choice) - 1
+                    if 0 <= choice_index < len(options_text):
+                        config['LIBRARY_CARD_USAGE_OPTION_INDEX'] = choice_index
+                        save_config(config) # Save the selected index
+                        break
+                    else:
+                        print("Invalid choice. Please enter a number from the list.")
+                except ValueError:
+                    print("Invalid input. Please enter a number.")
+        else:
+            print(f"Using saved library card usage option: {options_text[config['LIBRARY_CARD_USAGE_OPTION_INDEX']]}")
+
+        # Click the corresponding button based on the stored/selected index
+        option_buttons[config['LIBRARY_CARD_USAGE_OPTION_INDEX']].click(timeout=PLAYWRIGHT_TIMEOUT_MS)
+        try:
+            page.wait_for_load_state('networkidle', timeout=PLAYWRIGHT_TIMEOUT_MS)
+        except PlaywrightTimeoutError:
+            print("Note: network did not go idle after selecting card usage option; continuing anyway.")
+        time.sleep(3)
+        # Fix: Separated f-string for filename from os.path.join
+        filename = f"07_after_select_card_usage_{config['LIBRARY_CARD_USAGE_OPTION_INDEX']+1}.png"
+        save_debug_screenshot(page, filename)
+        return True
+
+    except PlaywrightTimeoutError as e:
+        print(f"Error: timed out during library card usage option step: {redact_urls(e)}")
+        return False
+    except Exception as e:
+        print(f"An error occurred while handling library card usage options: {redact_urls(e)}")
+        return False
+
+
+def _finish_sign_in_on_shelf(page):
+    """Open the Shelf tab when Libby is already signed in. Returns True when the shelf was reached."""
+    print("Navigating to audiobook section...")
+    print("Clicking 'Shelf' button in footer navigation...")
+    try:
+        page.click(SHELF_NAV_SELECTOR)
+        page.wait_for_load_state('networkidle')
+        time.sleep(2)
+        save_debug_screenshot(page, "14_on_shelf_page.png")
+    except PlaywrightTimeoutError:
+        print("Error: Could not find or click the 'Shelf' button. "
+              "The footer navigation might have changed or not loaded.")
+        return False
+    return True
+
+
 def sign_in_to_libby(page, sync=False):
     """Walk Libby's card sign-in on a fresh page and open the shelf.
 
@@ -5521,101 +5650,66 @@ def sign_in_to_libby(page, sync=False):
               "The page might have changed or loaded unexpectedly.")
         return False
 
-    # --- Handle library card usage option ---
-    print("\nHandling 'Where do you use your library card?' option...")
-    try:
-        # Wait for the options to be visible
-        page.wait_for_selector('.auth-ils-list button', timeout=PLAYWRIGHT_TIMEOUT_MS)
-
-        # Get all library choice buttons
-        library_choice_buttons = page.locator('.auth-ils-list button').all()
-        options_text = []
-        option_buttons = []
-        for i, button in enumerate(library_choice_buttons):
-            # inner_text() keeps line breaks between child elements (e.g. the
-            # option name and a "Recommended choice." badge); join them visibly.
-            text = button.inner_text().strip()
-            if text: # Only add non-empty text
-                text = ' — '.join(line.strip() for line in text.splitlines() if line.strip())
-                options_text.append(text)
-                option_buttons.append(button)
-
-        if not options_text:
-            print("No library card usage options found on the page.")
+    # --- Handle library card usage option (issue #5) ---
+    # Some libraries and sessions skip the "Where do you use your library card?"
+    # page and go straight to the card number form, or are already signed in.
+    stage = detect_card_usage_stage(page)
+    if stage == 'picker':
+        print("\nHandling 'Where do you use your library card?' option...")
+        if not choose_card_usage_option(page):
+            return False
+    elif stage == 'shelf':
+        print("\nNo 'Where do you use your library card?' page: already signed in to Libby. "
+              "Skipping the card sign-in.")
+        return _finish_sign_in_on_shelf(page)
+    elif stage == 'pin':
+        print("\nNo 'Where do you use your library card?' page: Libby is asking for the PIN. Continuing.")
+    elif stage == 'card':
+        print("\nNo 'Where do you use your library card?' page: Libby went straight to the card number form. "
+              "Continuing.")
+    else:
+        print("\nNo 'Where do you use your library card?' page appeared. Continuing with card sign-in.")
+    # Enter library card number, then "Next" (skipped when Libby already shows the PIN form)
+    if stage != 'pin' and not _visible_now(page, PIN_FIELD_SELECTOR):
+        print(format_card_entry_log(config['LIBRARY_CARD_NUMBER']))
+        try:
+            # Using the provided HTML, the input has id="shibui-form-input-control-0002"
+            # and placeholder="Search…". The ID is the most reliable selector.
+            page.fill(CARD_NUMBER_FIELD_SELECTOR, config['LIBRARY_CARD_NUMBER'])
+            page.wait_for_load_state('networkidle')
+            time.sleep(3) # Give time for search results to load (search happens automatically)
+            save_debug_screenshot(page, "08_after_card_number_input.png")
+        except PlaywrightTimeoutError:
+            if _visible_now(page, SHELF_NAV_SELECTOR) and not _visible_now(page, PIN_FIELD_SELECTOR):
+                print("The card number form did not appear, but Libby is already signed in. "
+                      "Skipping the card sign-in.")
+                return _finish_sign_in_on_shelf(page)
+            print("Error: Could not find or fill the library card number field. "
+                  "Please inspect the selector.")
             return False
 
-        # If the option index is not in config or invalid, list the options and prompt the user
-        if 'LIBRARY_CARD_USAGE_OPTION_INDEX' not in config or \
-           not (0 <= config['LIBRARY_CARD_USAGE_OPTION_INDEX'] < len(options_text)):
-            print("Where do you use your library card?")
-            for i, option in enumerate(options_text):
-                print(f"{i+1}. {option}")
-            while True:
-                try:
-                    choice = input("Enter the number of your choice: ")
-                    choice_index = int(choice) - 1
-                    if 0 <= choice_index < len(options_text):
-                        config['LIBRARY_CARD_USAGE_OPTION_INDEX'] = choice_index
-                        save_config(config) # Save the selected index
-                        break
-                    else:
-                        print("Invalid choice. Please enter a number from the list.")
-                except ValueError:
-                    print("Invalid input. Please enter a number.")
-        else:
-            print(f"Using saved library card usage option: {options_text[config['LIBRARY_CARD_USAGE_OPTION_INDEX']]}")
-
-        # Click the corresponding button based on the stored/selected index
-        option_buttons[config['LIBRARY_CARD_USAGE_OPTION_INDEX']].click(timeout=PLAYWRIGHT_TIMEOUT_MS)
+        # Click "Next" button
+        print("Clicking 'Next' button...")
         try:
-            page.wait_for_load_state('networkidle', timeout=PLAYWRIGHT_TIMEOUT_MS)
+            # Using triple double quotes for robustness
+            page.click("""button[role="button"]:has-text("Next")""")
+            page.wait_for_load_state('networkidle')
+            time.sleep(2) # Give a moment for the next page to load
+            save_debug_screenshot(page, "09_after_card_number_next.png")
         except PlaywrightTimeoutError:
-            print("Note: network did not go idle after selecting card usage option; continuing anyway.")
-        time.sleep(3)
-        # Fix: Separated f-string for filename from os.path.join
-        filename = f"07_after_select_card_usage_{config['LIBRARY_CARD_USAGE_OPTION_INDEX']+1}.png"
-        save_debug_screenshot(page, filename)
-
-    except PlaywrightTimeoutError as e:
-        print(f"Error: timed out during library card usage option step: {e}")
-        return False
-    except Exception as e:
-        print(f"An error occurred while handling library card usage options: {e}")
-        return False
-
-    # Enter library card number
-    print(format_card_entry_log(config['LIBRARY_CARD_NUMBER']))
-    try:
-        # Using the provided HTML, the input has id="shibui-form-input-control-0002"
-        # and placeholder="Search…". The ID is the most reliable selector.
-        page.fill('#shibui-form-input-control-0002', config['LIBRARY_CARD_NUMBER'])
-        page.wait_for_load_state('networkidle')
-        time.sleep(3) # Give time for search results to load (search happens automatically)
-        save_debug_screenshot(page, "08_after_card_number_input.png")
-    except PlaywrightTimeoutError:
-        print("Error: Could not find or fill the library card number field. "
-              "Please inspect the selector.")
-        return False
-
-    # Click "Next" button
-    print("Clicking 'Next' button...")
-    try:
-        # Using triple double quotes for robustness
-        page.click("""button[role="button"]:has-text("Next")""")
-        page.wait_for_load_state('networkidle')
-        time.sleep(2) # Give a moment for the next page to load
-        save_debug_screenshot(page, "09_after_card_number_next.png")
-    except PlaywrightTimeoutError:
-        print("Error: Could not find or click the 'Next' button. "
-              "The page might have changed or loaded unexpectedly.")
-        return False
+            if _visible_now(page, PIN_FIELD_SELECTOR):
+                print("No 'Next' button after the card number, but the PIN form is showing. Continuing.")
+            else:
+                print("Error: Could not find or click the 'Next' button. "
+                      "The page might have changed or loaded unexpectedly.")
+                return False
 
     # Enter PIN
     print(format_pin_entry_log())
     try:
         # Using the provided HTML, the input has id="shibui-form-input-control-0003"
         # and placeholder="Search…". The ID is the most reliable selector.
-        page.fill('#shibui-form-input-control-0003', config['LIBBY_PASSWORD'])
+        page.fill(PIN_FIELD_SELECTOR, config['LIBBY_PASSWORD'])
         page.wait_for_load_state('networkidle')
         time.sleep(3) # Give time for search results to load (search happens automatically)
         save_debug_screenshot(page, "10_after_pin_input.png")
