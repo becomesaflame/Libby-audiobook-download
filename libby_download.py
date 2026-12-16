@@ -5411,14 +5411,62 @@ def _visible_now(page, selector):
     return False
 
 
+def _editable_now(page, selector):
+    """True when an element matching selector is visible and enabled/editable right now."""
+    try:
+        loc = page.locator(selector)
+        count = loc.count()
+    except Exception:
+        return False
+    for i in range(min(count, 10)):
+        try:
+            item = loc.nth(i)
+            if item.is_visible() and item.is_enabled() and item.is_editable():
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def _pin_form_ready(page):
+    """True when Libby is waiting for the PIN: the PIN field can be typed into.
+
+    On the card-number form Libby also shows the PIN field, but disabled, so a
+    merely visible PIN field does not mean the card step is done. If the card
+    field is gone and a PIN field shows, treat that as the PIN form too.
+    """
+    if _editable_now(page, PIN_FIELD_SELECTOR):
+        return True
+    return (_visible_now(page, PIN_FIELD_SELECTOR)
+            and not _visible_now(page, CARD_NUMBER_FIELD_SELECTOR))
+
+
+def _signed_in_shelf_showing(page):
+    """True only when Libby is signed in and the shelf content is showing.
+
+    The footer Shelf tab is also visible on the sign-in screens, so it is not
+    enough on its own. Require the tab, no sign-in form (picker, card number or
+    PIN field), and shelf content (tiles, the tile list, or Loans/Holds counts).
+    """
+    if not _visible_now(page, SHELF_NAV_SELECTOR):
+        return False
+    for selector in (CARD_USAGE_PICKER_SELECTOR, CARD_NUMBER_FIELD_SELECTOR, PIN_FIELD_SELECTOR):
+        if _visible_now(page, selector):
+            return False
+    try:
+        return bool(read_shelf_signals(page))
+    except Exception:
+        return False
+
+
 def detect_card_usage_stage(page, timeout_ms=None, poll_s=0.5):
     """Wait (up to timeout_ms) to see what Libby shows after "Sign In With My Card".
 
     Returns:
       'picker' - the "Where do you use your library card?" choices are showing;
       'card'   - the card number form is showing (Libby skipped the picker);
-      'pin'    - the PIN form is showing;
-      'shelf'  - Libby is already signed in (the Shelf tab is showing);
+      'pin'    - the PIN form is showing and the PIN field can be typed into;
+      'shelf'  - Libby is already signed in (Shelf tab, no sign-in form, shelf content);
       'unknown'- none of these appeared before the timeout.
     The caller continues with card sign-in for 'card', 'pin' and 'unknown'.
     """
@@ -5428,11 +5476,11 @@ def detect_card_usage_stage(page, timeout_ms=None, poll_s=0.5):
     while True:
         if _visible_now(page, CARD_USAGE_PICKER_SELECTOR):
             return 'picker'
-        if _visible_now(page, PIN_FIELD_SELECTOR):
-            return 'pin'
         if _visible_now(page, CARD_NUMBER_FIELD_SELECTOR):
             return 'card'
-        if _visible_now(page, SHELF_NAV_SELECTOR):
+        if _pin_form_ready(page):
+            return 'pin'
+        if _signed_in_shelf_showing(page):
             return 'shelf'
         if time.monotonic() >= deadline:
             return 'unknown'
@@ -5670,7 +5718,7 @@ def sign_in_to_libby(page, sync=False):
     else:
         print("\nNo 'Where do you use your library card?' page appeared. Continuing with card sign-in.")
     # Enter library card number, then "Next" (skipped when Libby already shows the PIN form)
-    if stage != 'pin' and not _visible_now(page, PIN_FIELD_SELECTOR):
+    if stage != 'pin' and not _pin_form_ready(page):
         print(format_card_entry_log(config['LIBRARY_CARD_NUMBER']))
         try:
             # Using the provided HTML, the input has id="shibui-form-input-control-0002"
@@ -5680,7 +5728,7 @@ def sign_in_to_libby(page, sync=False):
             time.sleep(3) # Give time for search results to load (search happens automatically)
             save_debug_screenshot(page, "08_after_card_number_input.png")
         except PlaywrightTimeoutError:
-            if _visible_now(page, SHELF_NAV_SELECTOR) and not _visible_now(page, PIN_FIELD_SELECTOR):
+            if _signed_in_shelf_showing(page):
                 print("The card number form did not appear, but Libby is already signed in. "
                       "Skipping the card sign-in.")
                 return _finish_sign_in_on_shelf(page)
@@ -5697,7 +5745,7 @@ def sign_in_to_libby(page, sync=False):
             time.sleep(2) # Give a moment for the next page to load
             save_debug_screenshot(page, "09_after_card_number_next.png")
         except PlaywrightTimeoutError:
-            if _visible_now(page, PIN_FIELD_SELECTOR):
+            if _pin_form_ready(page):
                 print("No 'Next' button after the card number, but the PIN form is showing. Continuing.")
             else:
                 print("Error: Could not find or click the 'Next' button. "
