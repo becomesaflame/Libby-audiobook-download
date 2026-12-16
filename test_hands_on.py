@@ -612,6 +612,9 @@ class TestLogsAndFolders(unittest.TestCase):
         self.assertEqual(ld.DEBUG_SCREENSHOT_DIR, 'debug')
 
     def test_hands_on_screenshots_land_in_their_own_folders(self):
+        env = patch.dict(os.environ, {'LIBBY_DEBUG': '1'})   # screenshots only with LIBBY_DEBUG=1
+        env.start()
+        self.addCleanup(env.stop)
         page = MagicMock()
         self.addCleanup(setattr, ld, 'config', ld.config)
         ld.config = dict(CFG)

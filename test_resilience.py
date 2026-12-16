@@ -264,6 +264,12 @@ class TestSyncLoopRecovers(unittest.TestCase):
 
 
 class TestCardNeverSaved(unittest.TestCase):
+    def setUp(self):
+        # Snapshots and diagnostic screenshots are written only with LIBBY_DEBUG=1.
+        env = patch.dict(os.environ, {'LIBBY_DEBUG': '1'})
+        env.start()
+        self.addCleanup(env.stop)
+
     def test_mask_and_detect(self):
         text = f'Library Card: {CARD} at Boston Public Library'
         self.assertTrue(ld.text_shows_card_number(text, CFG))
