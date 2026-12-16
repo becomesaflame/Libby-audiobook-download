@@ -198,7 +198,7 @@ def log_only(msg):
     are still useful when digging through a run afterwards."""
     if _log_file:
         try:
-            _log_file.write(msg + "\n")
+            _log_file.write(redact_urls(msg) + "\n")
             _log_file.flush()
         except Exception:
             pass
@@ -544,6 +544,33 @@ def navigate_to_shelf(page, screenshot_dir=None):
         return False
 
 
+# --- Debug output (issue #4) ---------------------------------------------------
+# Page snapshots (snapshots/*.png, *.html), the numbered diagnostic screenshots
+# (debug/*.png) and the verbose per-part / per-iteration lines are written only
+# when LIBBY_DEBUG is set to 1/true/yes/on. Off by default.
+DEBUG_ENV = 'LIBBY_DEBUG'
+
+
+def debug_enabled(environ=None):
+    environ = os.environ if environ is None else environ
+    return str(environ.get(DEBUG_ENV, '') or '').strip().lower() in ('1', 'true', 'yes', 'on')
+
+
+def debug_print(msg):
+    """Print a verbose diagnostic line, only when LIBBY_DEBUG is on."""
+    if debug_enabled():
+        print(msg)
+
+
+_URL_IN_TEXT = re.compile(r'https?://[^\s\'"<>]+')
+
+
+def redact_urls(text):
+    """Replace URLs in text with <url>. Signed CDN and spine URLs carry tokens,
+    and error messages from requests or Playwright often quote the URL."""
+    return _URL_IN_TEXT.sub('<url>', str(text))
+
+
 SNAPSHOT_DIR = 'snapshots'
 # Numbered Playwright screenshots (01_initial_load.png and the rest) go here,
 # never into the audiobooks root that ShareSync mirrors.
@@ -629,7 +656,10 @@ def save_debug_screenshot(page, filename):
     """Write a diagnostic screenshot under ./debug, not the audiobooks folder.
 
     Skipped when the screen shows the library card number or a filled PIN.
+    Off unless LIBBY_DEBUG is set.
     """
+    if not debug_enabled():
+        return ''
     try:
         if page_shows_secret(page):
             print(f"  [debug] screenshot {filename} skipped: the screen shows the library card or PIN.")
@@ -649,7 +679,10 @@ def save_snapshot(page, name):
 
     The HTML always has the card number masked. The PNG is skipped when the
     screen shows the card number or a filled PIN field.
+    Off unless LIBBY_DEBUG is set (issue #4).
     """
+    if not debug_enabled():
+        return
     try:
         os.makedirs(SNAPSHOT_DIR, exist_ok=True)
         base = os.path.join(SNAPSHOT_DIR, f"{time.strftime('%Y%m%d-%H%M%S')}_{name}")
@@ -1007,11 +1040,11 @@ def download_part_from_signed_url(page, part_number, signed_url):
                 return _save_downloaded_part_bytes(part_number, base64.b64decode(result['b64']))
             print(f"  Iframe fetch of Part {part_number} returned HTTP {result.get('status') if result else 'no result'}")
         except Exception as e:
-            print(f"  Iframe fetch of Part {part_number} failed: {e}")
+            print(f"  Iframe fetch of Part {part_number} failed: {redact_urls(e)}")
     try:
         response = page.request.get(signed_url, timeout=60000, headers={"Range": "bytes=0-"})
     except Exception as e:
-        print(f"  Direct fetch of Part {part_number} failed: {e}")
+        print(f"  Direct fetch of Part {part_number} failed: {redact_urls(e)}")
         return False
     if response.status not in (200, 206):
         print(f"  Direct fetch of Part {part_number} returned HTTP {response.status}")
@@ -4652,7 +4685,7 @@ def handle_request(request):
                 _trigger_seq += 1
                 if _libby_url_template is None:
                     _libby_url_template = re.sub(r'Part\d+\.mp3\?cmpt=.*', '', request.url)
-                    print(f"Captured Libby URL template: {_libby_url_template}")
+                    debug_print(f"Captured Libby URL template: {redact_urls(_libby_url_template)}")
                 _signed_spine_urls[part_number] = request.url
 
                 # Only accept parts in strict ascending order. This means the player's
@@ -4667,7 +4700,7 @@ def handle_request(request):
             if accepted:
                 print(f"Detected in-order part trigger: Part {part_number} (accepted for download).")
             else:
-                print(f"Ignoring out-of-order Part {part_number} trigger (expected Part {expected}); will capture it when reached in order.")
+                debug_print(f"Ignoring out-of-order Part {part_number} trigger (expected Part {expected}); will capture it when reached in order.")
             # Do NOT attempt to get response body here, as it's typically empty or a redirect trigger.
             # We are just capturing the part number for the subsequent CDN request.
             return # Exit early, this request is just a trigger
@@ -4684,14 +4717,13 @@ def handle_request(request):
         
         # Check if this part has already been downloaded (based on the latest trigger)
         if part_number in downloaded_parts:
-            # print(f"Part {part_number} already downloaded, skipping CDN request: {request.url}")
             return
         
         # Get the final URL from the Playwright response object.
         # This ensures we have the correct, potentially redirected, CDN URL.
         response_pw = request.response() 
         if not response_pw:
-            print(f"No Playwright response object for CDN audio request (derived Part {part_number}): {request.url}")
+            debug_print(f"No Playwright response object for CDN audio request (derived Part {part_number}).")
             return
 
         cdn_audio_url = response_pw.url # Use the final URL from Playwright's response
@@ -4699,11 +4731,10 @@ def handle_request(request):
         # Basic check for media content type from Playwright's response headers
         content_type = response_pw.headers.get("content-type", "")
         if not content_type.startswith("audio/") and not content_type.startswith("video/"):
-            print(f"Skipping non-audio CDN request (content-type: {content_type}): {cdn_audio_url}")
+            debug_print(f"Skipping non-audio CDN request for derived Part {part_number} (content-type: {content_type}).")
             return
 
         # Proceed with download for the derived part_number using requests library
-        print(f"Processing CDN audio for derived Part {part_number}: {cdn_audio_url}")
         file_name = f"Part_{part_number:02d}.mp3"
         file_path = os.path.join(config['_DOWNLOAD_DIR'], file_name)
 
@@ -4724,7 +4755,7 @@ def handle_request(request):
                 elif probe.headers.get("content-length"):
                     remote_size = int(probe.headers["content-length"])
             except Exception as e:
-                print(f"  Size probe for Part {part_number} failed ({e}); will download normally.")
+                print(f"  Size probe for Part {part_number} failed ({redact_urls(e)}); will download normally.")
             if remote_size is not None and local_size == remote_size:
                 print(f"Skipping Part {part_number}: already on disk with matching size ({local_size} bytes).")
                 with active_downloads_lock:
@@ -4735,10 +4766,8 @@ def handle_request(request):
 
         with active_downloads_lock:
             active_downloads_count += 1
-        print(f"  Incremented active_downloads_count to: {active_downloads_count}")
 
         try:
-            print(f"  Making direct requests.get() call for Part {part_number} to {cdn_audio_url}...")
             # Use requests.get() to download the content directly.
             # Copy the original request headers (to carry over session/auth) but force a
             # full download: the browser's audio player often sends a Range header when it
@@ -4750,9 +4779,6 @@ def handle_request(request):
             download_response = http_get(cdn_audio_url, headers=download_headers, deadline_s=300, retries=2)
 
             content_length = len(download_response.content)
-            print(f"  Requests.get() Response Body Size: {content_length} bytes for Part {part_number}")
-            print(f"  Requests.get() Response Status: {download_response.status_code}")
-            print(f"  Requests.get() Response Headers: {download_response.headers}")
 
             # Accept 200 OK or 206 Partial Content (range request) when we have body content
             if (download_response.status_code in (200, 206)) and content_length > 0:
@@ -4763,33 +4789,28 @@ def handle_request(request):
                     with open(file_path, "wb") as f:
                         f.write(download_response.content)
 
-                    print(f"Successfully downloaded {file_name} ({content_length} bytes)")
+                    print(f"Part {part_number}: downloaded {content_length} bytes (HTTP {download_response.status_code}).")
                     downloaded_parts.add(part_number)
                     max_part_number_found = max(max_part_number_found, part_number)
                     
                     # Reset the trigger AFTER successfully downloading the corresponding CDN part
                     with active_downloads_lock:
-                        _latest_libby_part_number_trigger = None 
-                        print(f"  Reset _latest_libby_part_number_trigger to None after Part {part_number} download.")
+                        _latest_libby_part_number_trigger = None
             else:
-                print(f"Failed to download {file_name}. Status: {download_response.status_code}, Body Size: {content_length} bytes.")
+                print(f"Part {part_number}: download failed (HTTP {download_response.status_code}, {content_length} bytes).")
                 if download_response.status_code == 403:
                     print("  (403 Forbidden: Access denied. This might indicate an issue with session or token.)")
                 elif content_length == 0:
                     print("  (Empty response body received. This is unexpected for an actual audio part.)")
         except requests.exceptions.Timeout as e_timeout:
-            print(f"  TimeoutError: requests.get() for Part {part_number} timed out: {e_timeout}")
+            print(f"Part {part_number}: download timed out: {redact_urls(e_timeout)}")
         except requests.exceptions.RequestException as e:
-            print(f"  Requests Error: An error occurred during requests.get() for Part {part_number}: {e}")
+            print(f"Part {part_number}: download error: {redact_urls(e)}")
         except Exception as e:
-            print(f"An unexpected error occurred during download of {file_name} from {cdn_audio_url}: {e}")
+            print(f"Part {part_number}: unexpected download error: {redact_urls(e)}")
         finally:
             with active_downloads_lock:
                 active_downloads_count -= 1
-            print(f"  Decremented active_downloads_count to: {active_downloads_count}")
-    # else:
-    #     # Uncomment the line below for verbose debugging of all requests
-    #     # print(f"Skipping unrelated request: {request.url}")
             
 
 # Global variable for configuration (will be loaded in run())
@@ -4861,7 +4882,7 @@ def seek_search_for_part(page, player_frame, target, lo_px, hi_px, max_probes=20
         settled = tape_position_px(player_frame)
         if settled is None:
             settled = landed_px
-        print(f"  [seek-search] probe {probes}/{max_probes}: tape_px={settled:.0f} -> part {cur} (target {target})")
+        debug_print(f"  [seek-search] probe {probes}/{max_probes}: tape_px={settled:.0f} -> part {cur} (target {target})")
         if cur < target:
             s_lo = max(s_lo, settled)
         elif cur > target:
@@ -4975,8 +4996,8 @@ def download_playing_audiobook(page, book_download_dir, title_metadata, selected
                 nc_aria = first_btn.get_attribute('aria-label')
                 nc_bbox = first_btn.bounding_box()
         except Exception as e:
-            print(f"  [next-chapter] error reading button metadata: {e}")
-        print(f"  [next-chapter] count={nc_count} visible={nc_visible} aria-label={nc_aria!r} bbox={nc_bbox}")
+            debug_print(f"  [next-chapter] error reading button metadata: {redact_urls(e)}")
+        debug_print(f"  [next-chapter] count={nc_count} visible={nc_visible} aria-label={nc_aria!r} bbox={nc_bbox}")
 
         # End of book: the Next Chapter button is gone or no longer visible (it stays
         # in the DOM but hidden on the last chapter). Playback never reaches the true
@@ -5112,7 +5133,7 @@ def download_playing_audiobook(page, book_download_dir, title_metadata, selected
                             settled_px = tape_position_px(player_frame)
                             if settled_px is None:
                                 settled_px = landed_px
-                            print(f"  [seek-search] probe {probes}/{MAX_SEEK_PROBES}: tape_px={settled_px:.0f} (~{settled_px / TAPE_PX_PER_SEC / 60:.1f} min) -> part {cur} ({'fresh trigger' if fresh else 'no new trigger'}, target {target})")
+                            debug_print(f"  [seek-search] probe {probes}/{MAX_SEEK_PROBES}: tape_px={settled_px:.0f} (~{settled_px / TAPE_PX_PER_SEC / 60:.1f} min) -> part {cur} ({'fresh trigger' if fresh else 'no new trigger'}, target {target})")
                             if cur < target:
                                 s_lo = max(s_lo, settled_px)
                             elif cur > target:
@@ -5780,12 +5801,12 @@ def _run(sync=False, audiobooks_root=None, recheck_days=30, limit=None, headless
                     hold_titles, _ = collect_shelf_audiobook_holds(page)
                     ebook_titles, _ = collect_shelf_titles(page, 'data-title-tile-format_book')
     
-                    print(f"DEBUG: Parsed Audiobook Titles: {audiobook_titles}")
-                    print(f"DEBUG: Parsed Audiobook Authors: {audiobook_authors}")
+                    debug_print(f"DEBUG: Parsed Audiobook Titles: {audiobook_titles}")
+                    debug_print(f"DEBUG: Parsed Audiobook Authors: {audiobook_authors}")
                     if hold_titles:
-                        print(f"DEBUG: Audiobook holds on shelf (borrow first, not downloadable yet): {hold_titles}")
+                        debug_print(f"DEBUG: Audiobook holds on shelf (borrow first, not downloadable yet): {hold_titles}")
                     if ebook_titles:
-                        print(f"DEBUG: Ebook-only loans on shelf (not downloadable here): {ebook_titles}")
+                        debug_print(f"DEBUG: Ebook-only loans on shelf (not downloadable here): {ebook_titles}")
     
                     force_select_title = None
                     opened_from_borrow_success = False
@@ -5819,7 +5840,7 @@ def _run(sync=False, audiobooks_root=None, recheck_days=30, limit=None, headless
                             pause_browser_for_manual_borrow()
                             return
                         else:
-                            print(f"DEBUG: Loans after borrow: {audiobook_titles}")
+                            debug_print(f"DEBUG: Loans after borrow: {audiobook_titles}")
     
                     selected_title = None
                     selected_author = ''

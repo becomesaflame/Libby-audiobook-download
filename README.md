@@ -266,7 +266,7 @@ State is `libby_sync_state.json` next to the script (gitignored). It is rewritte
 
 The widget harvest walks several sort orders, then a few random samples, until the public profile count is met or it has made 40 requests. Requests are one second apart. Pass `--limit N` to process only the first N titles.
 
-Diagnostic screenshots go to `./debug`, not the audiobooks folder. Part files land in `{Author}/{Series}/{#}_{Title}/Part_NN.mp3` (or `{Author}/{Title}/` when there is no series). A cover image is saved in the same folder when OverDrive has one.
+Diagnostic screenshots (`./debug`) and page snapshots (`./snapshots/*.png`, `*.html`) are written only when `LIBBY_DEBUG=1` is set; they are off by default, and never go into the audiobooks folder. Each downloaded part logs one line with its part number, size and HTTP status; signed CDN URLs and response headers are not logged. Verbose per-part lines (out-of-order triggers, seek-search probes, Next Chapter button state) also appear only with `LIBBY_DEBUG=1`. Part files land in `{Author}/{Series}/{#}_{Title}/Part_NN.mp3` (or `{Author}/{Title}/` when there is no series). A cover image is saved in the same folder when OverDrive has one.
 
 ## Avoiding re-downloads
 
