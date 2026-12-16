@@ -1256,11 +1256,11 @@ def _sync_one_book_claimed(page, title, author, state, state_path, summary,
         if hold_counts is not None:
             print(f"  Holds on shelf: {hold_counts[0]} of {hold_limit} ({hold_reserve} kept free).")
 
-        def hold_guard():
-            fresh = shelf_hold_counts(page)
-            if fresh is None:
-                return True  # the hold sheet's own count is checked before confirming
-            return fresh[0] < hold_limit - hold_reserve
+        # Read once, here on the shelf. The guard is called later from the search
+        # page, where the shelf is not rendered and a fresh read counts 0 holds.
+        hold_guard = ld.HoldBudget(
+            hold_counts[0] if hold_counts is not None else None, hold_limit, hold_reserve,
+        )
 
         holds_full = hold_counts is not None and hold_counts[0] >= hold_limit - hold_reserve
 
@@ -1538,6 +1538,15 @@ def _sync_one_book_claimed(page, title, author, state, state_path, summary,
             state, key, result.get('title') or title, result.get('author') or author,
             result.get('detail') or 'loan slot reserved', state_path, summary,
             reason='loan slot reserved',
+        )
+        return
+    if status == ld.HOLD_LIMIT_REFUSED:
+        if multi_ids:
+            _track_edition_holds(state, key, title, author, multi_ids)
+        _record_deferred(
+            state, key, result.get('title') or title, result.get('author') or author,
+            'Libby refused the hold: holds limit reached', state_path, summary,
+            reason='holds limit reached',
         )
         return
     if status == HOLD_DEFERRED_HOLDS:

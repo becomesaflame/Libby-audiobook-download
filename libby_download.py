@@ -1533,6 +1533,7 @@ _LOAN_COUNT_RE = re.compile(r'(\d+)\s+of\s+(\d+)\s+loans', re.IGNORECASE)
 _HOLD_COUNT_RE = re.compile(r'(\d+)\s+of\s+(\d+)\s+holds', re.IGNORECASE)
 DEFAULT_HOLD_LIMIT = 10
 CIRC_HOLD_RESERVED = 'hold_reserved'
+CIRC_HOLDS_LIMIT = 'holds_limit'
 
 
 def parse_loan_counts(text):
@@ -1620,6 +1621,81 @@ def shelf_hold_counts(page):
     except Exception:
         pass
     return count, limit
+
+
+# What earlier hold sheets in this process showed: the card's own hold limit and
+# whether Libby refused a hold because the holds limit was reached.
+HOLD_PASS_MEMORY = {'card_limit': None, 'limit_reached': False}
+
+
+class HoldBudget:
+    """Hold-slot budget for automatic holds, read once from the shelf.
+
+    The shelf is the only page where the hold count can be read reliably. On the
+    search results page the shelf is not rendered, so re-reading there counts 0
+    hold tiles and lets holds through (holds reached 19 against a limit of 15 on
+    2026-12-16). The budget is read on the shelf before the search and then
+    carried to the search page and the hold sheet. It only goes up: every hold
+    placed, and every card count seen on a hold sheet, raises it.
+
+    A new hold is allowed only while the count is below limit - reserve, so one
+    hold slot stays free (15 -> stop at 14). An unknown count never allows a hold.
+    ``limit`` is the lower of the shelf/config limit and the card's own hold
+    limit once a hold sheet has shown it.
+    """
+
+    def __init__(self, count, limit, reserve=1):
+        self.count = count
+        self.limit = limit
+        self.reserve = reserve
+        self.limit_reached = bool(HOLD_PASS_MEMORY['limit_reached'])
+        card_limit = HOLD_PASS_MEMORY['card_limit']
+        if card_limit:
+            self.limit = card_limit if self.limit is None else min(self.limit, card_limit)
+
+    def __call__(self):
+        return self.allows()
+
+    def allows(self):
+        if self.limit_reached:
+            print("  Libby reported the holds limit is reached earlier in this pass; not placing a hold.")
+            return False
+        if self.count is None or self.limit is None:
+            print("  Hold count could not be read on the shelf; not placing a hold.")
+            return False
+        if self.count >= self.limit - self.reserve:
+            print(f"  Holds: {self.count} of {self.limit} ({self.reserve} kept free); not placing a hold.")
+            return False
+        return True
+
+    def note_placed(self, n=1):
+        if self.count is not None:
+            self.count += n
+
+    def note_card_counts(self, counts):
+        """Fold in the card's "N of M holds" from a hold sheet."""
+        if not counts:
+            return
+        used, limit = counts
+        if limit:
+            HOLD_PASS_MEMORY['card_limit'] = limit
+        if limit:
+            self.limit = limit if self.limit is None else min(self.limit, limit)
+        if self.count is None or used > self.count:
+            self.count = used
+
+    def note_limit_reached(self):
+        self.limit_reached = True
+        HOLD_PASS_MEMORY['limit_reached'] = True
+
+
+def circ_holds_limit_reached(page):
+    """True when Libby says the card is at its holds limit."""
+    try:
+        text = normalize_text(page.locator('body').inner_text(timeout=2000)).lower()
+    except Exception:
+        return False
+    return 'reached your holds limit' in text or 'holds limit for this card' in text
 
 
 def circ_hold_counts(page):
@@ -1736,6 +1812,12 @@ def _confirm_circ_action(page, verb, loan_limit=None, max_continue=3, max_try_ag
                     counts = circ_hold_counts(page)
                     if counts:
                         print(f"  Holds on the card: {counts[0]} of {counts[1]}.")
+                    if isinstance(hold_guard, HoldBudget):
+                        hold_guard.note_card_counts(counts)
+                        if not hold_guard.allows():
+                            print("  Placing this hold would use the reserved hold slot; not placing it.")
+                            return CIRC_HOLD_RESERVED
+                    elif counts:
                         if counts[0] >= counts[1] - reserve_holds_from_config():
                             print("  Placing this hold would use the reserved hold slot; not placing it.")
                             return CIRC_HOLD_RESERVED
@@ -1760,6 +1842,11 @@ def _confirm_circ_action(page, verb, loan_limit=None, max_continue=3, max_try_ag
             _settle(page)
             deadline = time.time() + PLAYWRIGHT_TIMEOUT_MS / 1000.0
             continue
+        if verb == 'hold' and circ_holds_limit_reached(page):
+            print("  Libby refused the hold: the card has reached its holds limit. Not retrying.")
+            if isinstance(hold_guard, HoldBudget):
+                hold_guard.note_limit_reached()
+            return CIRC_HOLDS_LIMIT
         try_again = _first_visible(page, CIRC_TRY_AGAIN_SELECTORS)
         if try_again is not None and retries < max_try_again:
             retries += 1
@@ -2893,17 +2980,30 @@ def _place_hold_on_tile(page, click_scope, tile, matched_title, matched_author, 
     save_snapshot(page, "after_hold_confirm")
     if confirmed == CIRC_HOLD_RESERVED:
         return hold_result(HOLD_DEFERRED_HOLDS, matched_title, matched_author, 'hold slot reserved')
+    if confirmed == CIRC_HOLDS_LIMIT:
+        save_snapshot(page, "holds_limit_refused")
+        return hold_result(HOLD_LIMIT_REFUSED, matched_title, matched_author,
+                           "Libby refused the hold: the card has reached its holds limit.")
 
     wait_sec = min(30, PLAYWRIGHT_TIMEOUT_MS / 1000.0)
     deadline = time.time() + wait_sec
     retries_left = 2
     while time.time() < deadline:
+        if circ_holds_limit_reached(page):
+            print(f"  Libby refused the hold on '{matched_title}': the card has reached its holds limit.")
+            if isinstance(hold_guard, HoldBudget):
+                hold_guard.note_limit_reached()
+            save_snapshot(page, "holds_limit_refused")
+            return hold_result(HOLD_LIMIT_REFUSED, matched_title, matched_author,
+                               "Libby refused the hold: the card has reached its holds limit.")
         if retry_after_circ_error(page, 'hold', retries_left):
             retries_left -= 1
             deadline = time.time() + wait_sec
             continue
         if _hold_placed_now(page, tile):
             print(f"Hold placed: '{matched_title}'.")
+            if isinstance(hold_guard, HoldBudget):
+                hold_guard.note_placed()
             return hold_result(HOLD_PLACED, matched_title, matched_author)
         time.sleep(0.5)
     print(f"Timed out waiting for the hold on '{matched_title}' to confirm.")
@@ -3269,6 +3369,7 @@ HOLD_UNKNOWN = 'unknown'
 HOLD_CAN_PLACE = 'can_place'
 HOLD_DEFERRED = 'deferred_loan_cap'
 HOLD_DEFERRED_HOLDS = 'deferred_hold_reserved'
+HOLD_LIMIT_REFUSED = 'holds_limit_refused'
 HOLD_MULTIPLE = 'multiple_editions'  # several editions match; see _handle_multiple_editions
 
 
