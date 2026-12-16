@@ -352,6 +352,9 @@ class TestSyncEditionPolicy(SyncCase):
                     'media_ids': {'all': [A, B], 'held': [A, B], 'placed': [B], 'deferred': [],
                                   'unholdable': [], 'failed': []}}
 
+        ld.HOLD_CARD_STATE.update(attempted=True, read_ok=True, home='bpl', last_known={}, cards={
+            'bpl': {'library': 'Boston Public Library', 'key': 'bpl', 'residency': 'home',
+                    'holds': 13, 'limit': 15, 'titles': []}})
         calls = self.run_book(holds=holds, place_side_effect=place, hold_counts=(13, 15))
         calls['place'].assert_called_once()
         self.assertTrue(seen['guard'])
@@ -369,6 +372,9 @@ class TestSyncEditionPolicy(SyncCase):
                     'media_ids': {'all': [A, B], 'held': [A], 'placed': [], 'deferred': [B],
                                   'unholdable': [], 'failed': []}}
 
+        ld.HOLD_CARD_STATE.update(attempted=True, read_ok=True, home='bpl', last_known={}, cards={
+            'bpl': {'library': 'Boston Public Library', 'key': 'bpl', 'residency': 'home',
+                    'holds': 14, 'limit': 15, 'titles': []}})
         self.run_book(holds=holds, place_side_effect=place, hold_counts=(14, 15))
         self.assertFalse(seen['guard'])
         self.assertEqual(self.state['edition_holds'][KEY]['editions'][B]['status'], 'deferred')
