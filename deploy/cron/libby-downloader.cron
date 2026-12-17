@@ -1,0 +1,18 @@
+# Libby audiobook downloader: one sync pass every 6 hours.
+#
+# Install for the user that owns the repository (replace the path first):
+#   crontab -e
+# and paste the line below. Or, for a system crontab in /etc/cron.d/, add the user name
+# before the command:
+#   0 */6 * * * YOUR_USER /path/to/Libby-audiobook-download/scripts/libby-start.sh --once
+#
+# --once runs a single pass and exits. If the previous pass is still running, the new run
+# logs that and exits 0. Settings come from scripts/libby-sync.env when that file exists.
+# cron starts jobs with a minimal PATH; add PATH=... above the line if Xvfb or the browser
+# live somewhere unusual.
+#
+# Output goes to logs/libby-start.log in the repository (the logs/ folder must exist, or
+# remove the redirection to have cron mail the output).
+
+SHELL=/bin/bash
+0 */6 * * * /path/to/Libby-audiobook-download/scripts/libby-start.sh --once >>/path/to/Libby-audiobook-download/logs/libby-start.log 2>&1

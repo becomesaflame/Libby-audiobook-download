@@ -1,36 +1,40 @@
-# Generic unit. Copy to /etc/systemd/system/libby-downloader.service and edit
-# every placeholder before enabling.
+# Generic unit for one scheduled sync pass. Used together with libby-downloader.timer.
+# Copy both files to /etc/systemd/system/ and edit every placeholder before enabling.
 #
-# User= must be an account that can read AND write the repository directory: the loop keeps
-# libby_sync_state.json, locks/, logs/ and its pid files there (or in LIBBY_HOME, if you set it),
+# User= must be an account that can read AND write the repository directory: each pass keeps
+# libby_sync_state.json, locks/, logs/ and its pid and lock files there (or in LIBBY_HOME, if you set it),
 # and the books go to the output folder from libby_config.json. The virtualenv, Playwright's browser
 # cache (~/.cache/ms-playwright for that user) and Google Chrome (if you use it) must be installed
-# for that same user. See the README, "Self-hosted on your own Linux server".
+# for that same user. See the README, "Scheduling".
 #
 # This unit does not start a desktop session. scripts/libby-start.sh launches
-# Xvfb on LIBBY_DISPLAY (default :99) for Chrome. Install the xvfb package.
-# Do not point DISPLAY at a session the machine parks when it is idle.
+# Xvfb on LIBBY_DISPLAY (default :99) for Chrome and stops it again when the pass ends.
+# Install the xvfb package. Do not point DISPLAY at a session the machine parks when it is idle.
 #
 #   sudo systemctl daemon-reload
-#   sudo systemctl enable --now libby-downloader.service
+#   sudo systemctl enable --now libby-downloader.timer
+#   systemctl list-timers libby-downloader.timer
 #   journalctl -u libby-downloader.service -f
+#
+# To run one pass right away:  sudo systemctl start libby-downloader.service
+#
+# Prefer a long-running loop instead? See libby-downloader-loop.service in this folder.
 
 [Unit]
-Description=Libby audiobook downloader
+Description=Libby audiobook downloader (one sync pass)
 After=network-online.target
 Wants=network-online.target
 
 [Service]
-Type=simple
+Type=oneshot
 User=YOUR_USER
 WorkingDirectory=/path/to/Libby-audiobook-download
 EnvironmentFile=-/path/to/Libby-audiobook-download/scripts/libby-sync.env
-ExecStart=/path/to/Libby-audiobook-download/scripts/libby-start.sh --foreground
+# One pass, then exit with the pass's exit code. If another pass or the loop holds the run lock,
+# --once logs that and exits 0.
+ExecStart=/path/to/Libby-audiobook-download/scripts/libby-start.sh --once
 # Stops the pass, its browser, the Xvfb and the book claims before systemd's own cleanup.
-ExecStop=/path/to/Libby-audiobook-download/scripts/libby-start.sh --stop
-TimeoutStopSec=60
-Restart=on-failure
-RestartSec=30
-
-[Install]
-WantedBy=multi-user.target
+ExecStopPost=/path/to/Libby-audiobook-download/scripts/libby-start.sh --stop
+# A pass can take a long time when several books are downloaded. The stall watchdog inside
+# libby-start.sh still kills a pass that stops writing output.
+TimeoutStartSec=infinity

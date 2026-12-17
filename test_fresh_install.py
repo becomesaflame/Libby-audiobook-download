@@ -540,7 +540,7 @@ class TestRepoFiles(unittest.TestCase):
         unit = self.read('deploy', 'systemd', 'libby-downloader.service')
         self.assertNotIn('StandardOutput', unit)
         self.assertNotIn('StandardError', unit)
-        self.assertIn('ExecStop=/path/to/Libby-audiobook-download/scripts/libby-start.sh --stop', unit)
+        self.assertIn('ExecStopPost=/path/to/Libby-audiobook-download/scripts/libby-start.sh --stop', unit)
         self.assertIn('must be an account that can read AND write', unit)
 
     def test_requirements_note_python_310(self):

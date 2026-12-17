@@ -8,7 +8,7 @@ The browser is a visible (headed) Chrome or Chromium window driven by Playwright
 
 > **Use your own card, and keep the files to yourself.** Automating Libby may conflict with the OverDrive and Libby terms, and it can get a card's web access limited. Use only your own card. Downloads are for your own personal listening. Do not share, upload, or redistribute them. This project is not affiliated with or endorsed by Libby, OverDrive, or any library.
 
-There are two ways to keep it running after the first pass, and you only need one. If you have a managed host with no systemd, an hourly scheduler can call `scripts/libby-start.sh --ensure`. If you have a Linux server you control, the systemd unit in `deploy/systemd/` can run the same loop. Both are described below. Cloning the repo is enough for either one; nothing in the scripts is tied to a particular machine, display, or network share.
+After the first pass, schedule it. The default is a scheduler that runs one pass at a time: a **systemd timer** (`deploy/systemd/libby-downloader.service` and `libby-downloader.timer`) or a **cron** job (`deploy/cron/libby-downloader.cron`), both calling `scripts/libby-start.sh --once` every 6 hours. Each `--once` run does one sync pass and exits, so nothing stays running between passes. On a host that has neither systemd nor cron, the older long-running loop (`--foreground`, or `--ensure` from an hourly scheduler) still works. All of these are described under "Scheduling" below. Cloning the repo is enough for any of them; nothing in the scripts is tied to a particular machine, display, or network share.
 
 An empty shelf is a normal shelf, not an error. The log never shows your full card number or your PIN: the card appears only as its last four digits, and the PIN is reported only as `PIN: set` so you can see it was found without it being written to the log.
 
@@ -51,7 +51,7 @@ If you cannot install Chrome, install Playwright's Chromium instead and read "Wh
 python -m playwright install --with-deps chromium
 ```
 
-If the system libraries are already installed, you can leave out `--with-deps`. The browser goes into Playwright's normal cache (`~/.cache/ms-playwright`), and the scripts use that same cache. Nothing is downloaded a second time unless you set `PLAYWRIGHT_BROWSERS_PATH` yourself.
+If the system libraries are already installed, you can leave out `--with-deps`. The browser goes into Playwright's normal cache (``/.cache/ms-playwright`), and the scripts use that same cache. Nothing is downloaded a second time unless you set `PLAYWRIGHT_BROWSERS_PATH` yourself.
 
 ### Which browser
 
@@ -107,7 +107,7 @@ Script settings (display, virtualenv, sleeps, the copy hook) live in the environ
 | --- | --- |
 | `LIBBY_HOME` | The repository directory. Logs (`logs/`), `libby-start.pid`, `xvfb.pid` and `pushed_books.txt` live here, so the user running the loop must be able to write to it. |
 | `LIBBY_VENV` | `$LIBBY_HOME/.venv`, which is the `.venv` the Install step made. `scripts/ensure_env.sh` creates it when it is missing and installs the requirements, but **never deletes an existing one**: a broken virtualenv is reported and left for you to fix. `LIBBY_PYTHON` overrides the interpreter. `LIBBY_SKIP_ENSURE_ENV=1` skips the check. |
-| `PLAYWRIGHT_BROWSERS_PATH` | Unset, so Playwright's default cache (`~/.cache/ms-playwright`) is used. |
+| `PLAYWRIGHT_BROWSERS_PATH` | Unset, so Playwright's default cache (``/.cache/ms-playwright`) is used. |
 
 The rest are explained inside the example file. Copy `scripts/libby-sync.env.example` and uncomment what you need. That file is gitignored. If it names a push host, lock it the same way the config is locked:
 
@@ -136,41 +136,72 @@ When the dry run looks right, run the first live pass:
 python libby_download.py --sync --limit 3
 ```
 
-Three Want to Read titles, then stop. When that looks right, start the loop with `--ensure` or the systemd unit and drop the limit.
+Three Want to Read titles, then stop. When that looks right, set up the schedule (a systemd timer or cron, see "Scheduling") and drop the limit.
 
 An interactive `python libby_download.py` (no flags) still signs in and asks which shelf audiobook to download. That path can also prompt for the card, PIN, library, and card-usage choice and save them. Interactive and `--title` runs log to `libby_interactive.log` and `libby_cli.log`; `--sync` logs to `libby_run.log`; all `*.log` files are gitignored.
 
-## Quick start on a managed bot environment
+## Scheduling
 
-Use this when the machine has no systemd and no cron, and something else wakes up once an hour (a bot routine, or cron if the host has it).
+Pick one. A systemd timer or cron is the normal choice on a Linux machine; both run `scripts/libby-start.sh --once`, which does one sync pass and exits with that pass's exit code.
 
-The hourly job only needs to start the loop if it is not already running:
+`scripts/libby-start.sh --once`:
+
+* Starts Xvfb on `LIBBY_DISPLAY` (default `:99`) if needed, checks the virtualenv and browser, runs one watched sync pass, runs the optional copy hook (`scripts/push_done.sh`) when a push destination is configured, stops the Xvfb it started, and exits.
+* Takes a run lock (`libby-run.lock` in `LIBBY_HOME`). If the previous pass is still running when the next one is due, or the loop is running, the new run logs `another Libby run holds the lock; skipping this pass` and exits 0. Background processes such as Xvfb do not inherit the lock, so it is released as soon as the run ends.
+* The stall watchdog still applies: a pass that writes nothing for `LIBBY_STALL_SECONDS` (default 1200) is killed and the run exits 5.
+* Writes to stdout, so systemd sends it to the journal and cron can redirect it to a file.
+* `scripts/libby-start.sh --stop`, or a plain `kill` of its pid, stops a running `--once` pass, its browser and its Xvfb, and releases the book claims.
+
+### systemd timer (recommended on Linux servers)
+
+Install the `xvfb` package. The clone, virtualenv, and `libby_config.json` are the steps above. Copy the service and the timer, and replace `YOUR_USER` and every `/path/to/Libby-audiobook-download` in both:
+
+```bash
+sudo cp deploy/systemd/libby-downloader.service deploy/systemd/libby-downloader.timer /etc/systemd/system/
+sudoedit /etc/systemd/system/libby-downloader.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now libby-downloader.timer
+systemctl list-timers libby-downloader.timer
+journalctl -u libby-downloader.service -f
+```
+
+Enable the **timer**, not the service. The timer starts `libby-downloader.service` every 6 hours (`OnCalendar=*-*-* 00/6:00:00`), up to 15 minutes later (`RandomizedDelaySec=15min`), and runs a missed pass soon after the machine comes back if it was off or asleep at the scheduled time (`Persistent=true`). To run a pass right away, `sudo systemctl start libby-downloader.service`.
+
+The service's `User` must be an account that can read **and write** the repository directory (or `LIBBY_HOME`), and the virtualenv, Playwright's browser cache and Chrome (if you use it) must be installed for that user.
+
+The service is `Type=oneshot` with `ExecStart=scripts/libby-start.sh --once`, so systemd waits for the pass to finish and records its exit code. `TimeoutStartSec=infinity` lets a long pass finish; the stall watchdog still kills a hung pass. `ExecStopPost` runs `scripts/libby-start.sh --stop` after the pass, which does nothing after a normal end and cleans up if the pass was stopped or killed. The unit waits for `network-online.target` and reads `scripts/libby-sync.env` when that file exists (`EnvironmentFile=-...`). It does not start a desktop session. `libby-start.sh` launches Xvfb on `LIBBY_DISPLAY`. Do not point `DISPLAY` at a session the machine parks when it is idle.
+
+User units work too: put both files in `~/.config/systemd/user/`, remove the `User=` line, and use `systemctl --user`. For passes to run while you are logged out, enable lingering (`loginctl enable-linger`).
+
+### cron
+
+Install the `xvfb` package. Add the line from `deploy/cron/libby-downloader.cron` to the crontab of the user that owns the repository, with the path replaced:
+
+```bash
+crontab -e
+```
+
+```cron
+0 */6 * * * /path/to/Libby-audiobook-download/scripts/libby-start.sh --once >>/path/to/Libby-audiobook-download/logs/libby-start.log 2>&1
+```
+
+That runs one pass at 00:00, 06:00, 12:00 and 18:00. Create the `logs/` folder first, or drop the redirection and let cron mail the output. cron starts jobs with a small `PATH`; if `Xvfb` is installed somewhere unusual, set `PATH=` at the top of the crontab. For a system crontab in `/etc/cron.d/`, put the user name between the schedule and the command, as the comment in the example file shows.
+
+### Without systemd or cron: the long-running loop
+
+Use this only when the machine has no systemd and no cron, and something else wakes up now and then (for example an hourly job on a managed host). The loop is a long-lived process that sleeps between passes. Its sleeps count only time the machine is awake, so on a host that suspends or pauses when idle the gap between passes can stretch well past the configured sleep. A timer or cron job does not have that problem.
+
+An hourly job only needs to start the loop if it is not already running:
 
 ```bash
 /path/to/Libby-audiobook-download/scripts/libby-start.sh --ensure
 ```
 
-`--ensure` takes a lock, checks the pid file, and does nothing if the loop is already up. The loop itself sleeps between passes (`LIBBY_SLEEP_OK`, default 6 hours, or `LIBBY_SLEEP_FAIL`, default 10 minutes, after a failed pass). The hourly call is what brings it back after a reboot.
+`--ensure` takes a lock, checks the pid file, and does nothing if the loop is already up or a `--once` pass is running. The loop itself sleeps between passes (`LIBBY_SLEEP_OK`, default 6 hours, or `LIBBY_SLEEP_FAIL`, default 10 minutes, after a failed pass). The hourly call is what brings it back after a reboot. To run the loop in the foreground instead, use `scripts/libby-start.sh --foreground`.
 
-The script starts Xvfb on `LIBBY_DISPLAY` (default `:99`) and stops it again when the loop stops. Logs from this mode go to `$LIBBY_HOME/logs/libby-start.log`. `LIBBY_HOME` defaults to the repo directory.
+The script starts Xvfb on `LIBBY_DISPLAY` (default `:99`) and stops it again when the loop stops. Logs from `--ensure` go to `$LIBBY_HOME/logs/libby-start.log`. `LIBBY_HOME` defaults to the repo directory.
 
-## Self-hosted on your own Linux server
-
-Install the `xvfb` package. The clone, virtualenv, and `libby_config.json` are the steps above. Copy the unit and replace `YOUR_USER` and every `/path/to/Libby-audiobook-download`:
-
-```bash
-sudo cp deploy/systemd/libby-downloader.service /etc/systemd/system/libby-downloader.service
-sudoedit /etc/systemd/system/libby-downloader.service
-sudo systemctl daemon-reload
-sudo systemctl enable --now libby-downloader.service
-journalctl -u libby-downloader.service -f
-```
-
-The unit's `User` must be an account that can read **and write** the repository directory (or `LIBBY_HOME`), and the virtualenv, Playwright's browser cache and Chrome (if you use it) must be installed for that user.
-
-`ExecStart` is `scripts/libby-start.sh --foreground` and `ExecStop` is `scripts/libby-start.sh --stop`, so stopping the service also stops the pass, its browser and the Xvfb and releases the book claims. That runs the loop in the foreground and writes to stdout, which systemd sends to the journal. The stall watchdog watches a heartbeat file the pass touches on every write, so it still notices a hung pass when stdout is the journal rather than a file.
-
-The unit sends stdout and stderr to the journal (systemd's default), waits for `network-online.target`, restarts on failure, and reads `scripts/libby-sync.env` when that file exists (`EnvironmentFile=-...`). It does not start a desktop session. `libby-start.sh` launches Xvfb on `LIBBY_DISPLAY`. Do not point `DISPLAY` at a session the machine parks when it is idle.
+If you run the loop under systemd, `deploy/systemd/libby-downloader-loop.service` is the unit for it (`Type=simple`, `ExecStart=... --foreground`, `Restart=on-failure`). Do not enable it together with the timer.
 
 ## Updating
 
@@ -190,12 +221,12 @@ python -m playwright install --with-deps chrome
 # python -m playwright install --with-deps chromium
 ```
 
-Then restart the loop.
+Then let the next scheduled pass use the new code. Nothing needs restarting with the timer or cron, because each pass starts fresh. To run a pass right away, `sudo systemctl start libby-downloader.service`, or run `scripts/libby-start.sh --once` yourself.
 
-On systemd:
+If you use the loop instead, restart it. On the loop unit:
 
 ```bash
-sudo systemctl restart libby-downloader.service
+sudo systemctl restart libby-downloader-loop.service
 ```
 
 To stop a loop started with `--ensure` or `--foreground` (on a managed host, or by hand):
@@ -206,7 +237,7 @@ scripts/libby-start.sh --stop
 
 `--stop` ends the loop, the pass it is running, that pass's browser, and the Xvfb the loop started, and releases the book claims the pass held. It is safe to run when nothing is running. A plain `kill "$(cat libby-start.pid)"` does the same cleanup, because the loop traps the signal. Claims left by a pass that was killed with `kill -9` are cleaned up by the 24-hour stale-claim rule.
 
-The next hourly `scripts/libby-start.sh --ensure` starts a new loop. To start one immediately, run `--ensure` after `--stop`.
+The next hourly `scripts/libby-start.sh --ensure` starts a new loop. To start one immediately, run `--ensure` after `--stop`. With the timer or cron, `--stop` only ends a pass that is running now; the next scheduled run starts a new pass. To stop scheduled runs, disable the timer (`sudo systemctl disable --now libby-downloader.timer`) or remove the cron line.
 
 `libby_config.json`, `libby_sync_state.json`, `scripts/libby-sync.env`, and `locks/` are gitignored, so a pull leaves them in place.
 
@@ -307,12 +338,13 @@ LIBBY_PUSH_HOST=nas-host
 LIBBY_PUSH_DEST=/mnt/nas/audiobooks
 ```
 
-`LIBBY_PUSH_SOURCE` defaults to the audiobooks folder (`LIBBY_AUDIOBOOKS_ROOT` or `AUDIOBOOKS_ROOT`). During the sleep between passes the loop runs the copy again every `LIBBY_PUSH_INTERVAL` seconds (default 120) so a book that failed to copy is retried without a second service. A folder is marked in `pushed_books.txt` only after the destination listing matches.
+`LIBBY_PUSH_SOURCE` defaults to the audiobooks folder (`LIBBY_AUDIOBOOKS_ROOT` or `AUDIOBOOKS_ROOT`). During the sleep between passes the loop runs the copy again every `LIBBY_PUSH_INTERVAL` seconds (default 120) so a book that failed to copy is retried without a second service. With `--once` (the timer or cron) the copy runs once at the end of each pass, and a copy that failed is retried at the end of the next pass. A folder is marked in `pushed_books.txt` only after the destination listing matches.
 
 ## Troubleshooting
 
-* **The loop is not running.** On a bot host, run `scripts/libby-start.sh --ensure` and read `$LIBBY_HOME/logs/libby-start.log`. On systemd, use `systemctl status libby-downloader.service` and `journalctl -u libby-downloader.service`.
-* **A pass sits and then dies with `WATCHDOG`.** The pass did not write anything for `LIBBY_STALL_SECONDS` (default 1200). The next loop starts after `LIBBY_SLEEP_FAIL`.
+* **No passes are running on schedule.** With the systemd timer, check `systemctl list-timers libby-downloader.timer`, `systemctl status libby-downloader.service` and `journalctl -u libby-downloader.service`. With cron, read `logs/libby-start.log` and check `crontab -l`. If the log says `another Libby run holds the lock; skipping this pass`, an earlier pass or the loop was still running.
+* **The loop is not running.** On a host without systemd or cron, run `scripts/libby-start.sh --ensure` and read `$LIBBY_HOME/logs/libby-start.log`. With the loop unit, use `systemctl status libby-downloader-loop.service` and `journalctl -u libby-downloader-loop.service`.
+* **A pass sits and then dies with `WATCHDOG`.** The pass did not write anything for `LIBBY_STALL_SECONDS` (default 1200). The next scheduled run tries again; the loop retries after `LIBBY_SLEEP_FAIL`.
 * **`Xvfb is not installed`.** Install the `xvfb` package, or set `LIBBY_XVFB=0` and `DISPLAY` to a display you control.
 * **`--sync` exits 2 about the library key.** Set `LIBBY_LIBRARY_KEY` to the slug in your Libby library URL.
 * **The browser does not start.** The log says which browser was chosen and prints the install command for it. Install Google Chrome with `python -m playwright install --with-deps chrome` (see "Install" and "Which browser"). If you cannot install Chrome, install Playwright's Chromium with `python -m playwright install --with-deps chromium` instead; full downloads on it are untested. Or set `BROWSER_CHANNEL` to pick a browser.
