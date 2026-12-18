@@ -154,7 +154,7 @@ Pick one. A systemd timer or cron is the normal choice on a Linux machine; both 
 
 ### systemd timer (recommended on Linux servers)
 
-Install the `xvfb` package. The clone, virtualenv, and `libby_config.json` are the steps above. Copy the service and the timer, and replace `YOUR_USER` and every `/path/to/Libby-audiobook-download` in both:
+Install the `xvfb` package. The clone, virtualenv, and `libby_config.json` are the steps above. Copy the service and the timer, and replace `YOUR_USER` and every `/path/to/Libby-audiobook-download` in `libby-downloader.service`:
 
 ```bash
 sudo cp deploy/systemd/libby-downloader.service deploy/systemd/libby-downloader.timer /etc/systemd/system/
