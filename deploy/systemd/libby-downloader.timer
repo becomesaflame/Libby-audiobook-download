@@ -1,0 +1,22 @@
+# Runs libby-downloader.service (one sync pass) every 6 hours.
+# Copy to /etc/systemd/system/ together with libby-downloader.service.
+#
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now libby-downloader.timer
+#   systemctl list-timers libby-downloader.timer
+#
+# Change OnCalendar to run more or less often, for example *-*-* 03:30:00 for once a day.
+
+[Unit]
+Description=Run the Libby audiobook downloader every 6 hours
+
+[Timer]
+OnCalendar=*-*-* 00/6:00:00
+# Spread the start over up to 15 minutes so many installs do not hit Libby at the same moment.
+RandomizedDelaySec=15min
+# If the machine was off or suspended at a scheduled time, run one pass soon after it is back.
+Persistent=true
+Unit=libby-downloader.service
+
+[Install]
+WantedBy=timers.target
