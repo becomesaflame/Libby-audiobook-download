@@ -200,7 +200,7 @@ def completed_download_still_present(record):
 
 def empty_sync_state():
     return {'version': 1, 'completed': {}, 'holds': {}, 'skipped': {}, 'errors': {}, 'editions': {}, 'edition_holds': {},
-            'allowed': {}, 'attempts': {}}
+            'allowed': {}, 'attempts': {}, 'borrowed': {}}
 
 
 def load_sync_state(path=None):
@@ -218,7 +218,7 @@ def load_sync_state(path=None):
         data['editions'] = {}
     if not isinstance(data.get('edition_holds'), dict):
         data['edition_holds'] = {}
-    for section in ('allowed', 'attempts'):
+    for section in ('allowed', 'attempts', 'borrowed'):
         if not isinstance(data.get(section), dict):
             data[section] = {}
     data.setdefault('version', 1)
@@ -655,6 +655,7 @@ def _download_loan_once(page, title, author, opened_from_borrow_success=False, m
     )
     print(f"Download directory for this book: {book_dir}")
     os.makedirs(book_dir, exist_ok=True)
+    led.mark_download_started(book_dir)
     download_cover_image(title_metadata.get('cover_url'), book_dir)
     ld.config['_DOWNLOAD_DIR'] = book_dir
     parts = 0
@@ -745,6 +746,10 @@ def _finish_verified_download(page, state, key, download, title, author, summary
     state.setdefault('errors', {}).pop(key, None)
     (state.get('attempts') or {}).pop(key, None)
     (state.get('skipped') or {}).pop(key, None)
+    if returned:
+        (state.get('borrowed') or {}).pop(key, None)
+    if record.get('path'):
+        led.mark_download_complete(record['path'])
     if key in (state.get('allowed') or {}):
         state['allowed'].pop(key, None)
         state.setdefault(ALLOWED_REMOVED, set()).add(key)
@@ -922,17 +927,72 @@ def build_sync_context(page, state, state_path, config=None, ledger_path=None, f
     ledger_path = ledger_path or led.resolve_ledger_path(root, config)
     ledger = led.load_ledger(ledger_path)
     roots = led.existing_book_roots(root, config)
-    folders = led.scan_book_folders(roots)
+    folders = led.scan_book_folders(
+        roots, download_root=root, incomplete_keys=led.incomplete_download_keys(state),
+    )
     context = SyncContext(ledger_path=ledger_path, ledger=ledger, folders=folders,
                           history_enabled=led.history_check_enabled(config))
     print(f"[ledger] {ledger_path}: {len(ledger)} book(s); {len(folders)} book folder(s) under "
           f"{', '.join(roots) or 'no root'}.")
+    refresh_external_ledger(context, state, config, download_root=root)
     merge_ledger_and_state(context, state, state_path)
     if fetch_history and context.history_enabled and page is not None:
         context.history = fetch_libby_history(page)
     elif not context.history_enabled:
         print("[history] Timeline check is off (LIBBY_HISTORY_CHECK).")
     return context
+
+
+def refresh_external_ledger(context, state, config=None, download_root='', runner=None):
+    """Rescan external libraries into the ledger. Called on every sync pass.
+
+    Complete folders under LIBBY_EXISTING_BOOK_ROOTS, plus books named by
+    LIBBY_EXISTING_BOOKS_FILE or printed by LIBBY_EXTERNAL_SCAN_COMMAND, are
+    recorded so a book added to that library after setup is seen on the next
+    pass. Folders under the download root are not written here: those count
+    only after this tool verifies them, or when a later lookup finds a folder
+    that is not an unfinished download.
+    """
+    if not context or not context.ledger_path:
+        return []
+    allowed = (state or {}).get('allowed') or {}
+    items = []
+    download_root = os.path.abspath(download_root) if download_root else ''
+    for folder in context.folders or ():
+        if not folder.get('complete'):
+            continue
+        path = os.path.abspath(folder.get('path') or '')
+        if download_root and (path == download_root or path.startswith(download_root + os.sep)):
+            continue
+        key = book_sync_key(folder.get('title') or '', folder.get('author') or '')
+        if key in allowed or key in context.ledger:
+            continue
+        items.append(dict(
+            title=folder.get('title') or '', author=folder.get('author') or '',
+            source=led.SOURCE_FOLDER, book_path=path, key=key,
+            folder_titles=[folder.get('title') or ''],
+        ))
+    for book in led.load_external_books(config, runner=runner):
+        title, author = book.get('title') or '', book.get('author') or ''
+        if not title:
+            continue
+        key = book_sync_key(title, author)
+        if key in allowed or key in context.ledger or any(item.get('key') == key for item in items):
+            continue
+        items.append(dict(
+            title=title, author=author, source=led.SOURCE_FOLDER,
+            book_path=book.get('path') or '', key=key, folder_titles=[title],
+        ))
+    if not items:
+        return []
+    try:
+        keys = led.record_books(context.ledger_path, items)
+        context.ledger.update(led.load_ledger(context.ledger_path))
+        print(f"[ledger] recorded {len(keys)} book(s) from the external library scan.")
+        return keys
+    except OSError as exc:
+        print(f"[ledger] could not write {context.ledger_path}: {exc}")
+        return []
 
 
 def merge_ledger_and_state(context, state, state_path):
@@ -1016,7 +1076,7 @@ def forget_book_everywhere(title, author='', state_path=None, ledger_path=None, 
     cleared = []
     with _state_lock(path):
         state = load_sync_state(path)
-        for section in ('completed', 'skipped', 'errors', 'attempts', 'deferred'):
+        for section in ('completed', 'skipped', 'errors', 'attempts', 'deferred', 'borrowed'):
             bucket = state.get(section)
             if isinstance(bucket, dict) and bucket.pop(key, None) is not None:
                 cleared.append(section)
@@ -1033,6 +1093,33 @@ def forget_book_everywhere(title, author='', state_path=None, ledger_path=None, 
     if ledger_path and led.forget_book(ledger_path, title, author):
         cleared.append('ledger')
     return key, cleared
+
+
+def note_script_borrow(state, key, title, author, state_path, media_id=''):
+    """Remember that this script borrowed the book, so a later skip_done can return it."""
+    record = {'title': title, 'author': author, 'at': _utc_now()}
+    if media_id:
+        record['media_id'] = str(media_id)
+    state.setdefault('borrowed', {})[key] = record
+    save_sync_state(state, state_path)
+
+
+def _return_script_borrow(page, state, key, title, author, state_path, summary):
+    """Return a loan this script borrowed. A loan with no borrowed record is left alone."""
+    print("  [ledger] it is still on loan in Libby, and this script borrowed it; returning the loan.")
+    if return_audiobook_loan(page, title, author):
+        (state.get('borrowed') or {}).pop(key, None)
+        record = (state.get('completed') or {}).get(key)
+        if isinstance(record, dict):
+            record['returned'] = True
+            record['updated_at'] = _utc_now()
+        save_sync_state(state, state_path)
+        summary['returned'] += 1
+    else:
+        _save_state_record(state, 'errors', key, {
+            'title': title, 'author': author, 'detail': 'return failed', 'updated_at': _utc_now(),
+        }, state_path)
+        summary['failed'] += 1
 
 
 def loan_hits_on_shelf(loans, title, author=''):
@@ -1121,7 +1208,11 @@ def _dry_run_book(page, title, author, key, action, payload, finished, state, su
         _dry(f"would skip '{title}': already finished ({source}: {record.get('path') or 'no path recorded'}). "
              "Nothing borrowed, held or downloaded.")
         if loan_hits_on_shelf(loans, title, author):
-            _dry("it is still on loan in Libby; the loan would be left alone.")
+            if key in (state.get('borrowed') or {}):
+                _dry("it is still on loan in Libby, and this script borrowed it; the loan would be returned.")
+                _would(summary, 'would_return')
+            else:
+                _dry("it is still on loan in Libby; the loan would be left alone.")
         if key in (state.get('edition_holds') or {}):
             if _own_download(payload):
                 _dry("leftover edition holds for it would be cancelled.")
@@ -1293,7 +1384,10 @@ def _sync_one_book_claimed(page, title, author, state, state_path, summary,
         _note_finished(title, author, finished or {'source': 'state', 'record': payload or {}}, state, state_path,
                        summary)
         if loan_hits_on_shelf(loans, title, author):
-            print("  [ledger] it is still on loan in Libby; leaving the loan alone (return it there to free the slot).")
+            if key in (state.get('borrowed') or {}):
+                _return_script_borrow(page, state, key, title, author, state_path, summary)
+            else:
+                print("  [ledger] it is still on loan in Libby; leaving the loan alone (return it there to free the slot).")
         if key in (state.get('edition_holds') or {}):
             if _own_download(payload):
                 chosen = ((state.get('editions') or {}).get(key) or {}).get('media_id') \
@@ -1420,6 +1514,7 @@ def _sync_one_book_claimed(page, title, author, state, state_path, summary,
                 }, state_path)
                 summary['failed'] += 1
                 return
+            note_script_borrow(state, key, borrowed_title, author, state_path, media_id=mid)
             edition_log(f"choice: '{title}' -> OverDrive {mid}, the first edition whose hold came in. Borrowed.")
             opened = borrow_success_visible(page, borrowed_title)
             download = download_loan_for_sync(
@@ -1453,6 +1548,7 @@ def _sync_one_book_claimed(page, title, author, state, state_path, summary,
             payload['updated_at'] = _utc_now()
             state.setdefault('completed', {})[key] = payload
             state.setdefault('errors', {}).pop(key, None)
+            (state.get('borrowed') or {}).pop(key, None)
             save_sync_state(state, state_path)
             summary['returned'] += 1
         else:
@@ -1505,6 +1601,7 @@ def _sync_one_book_claimed(page, title, author, state, state_path, summary,
         if key in (state.get('edition_holds') or {}):
             mid = str(fresh[0].get('title_id') or '')
             edition_log(f"hold granted: '{title}' OverDrive {mid or '?'} was borrowed.")
+        note_script_borrow(state, key, borrowed_title, author, state_path, media_id=mid)
         opened = borrow_success_visible(page, borrowed_title)
         download = download_loan_for_sync(
             page, borrowed_title, author, opened_from_borrow_success=opened,
@@ -1536,6 +1633,7 @@ def _sync_one_book_claimed(page, title, author, state, state_path, summary,
     if status == HOLD_BORROWED:
         # Available now: borrow was already clicked. No operator prompt.
         _clear_not_owned(state, key)
+        note_script_borrow(state, key, matched_title, matched_author, state_path, media_id=picked_id)
         download = download_loan_for_sync(
             page, matched_title, matched_author, opened_from_borrow_success=True, **picked,
         )
@@ -1760,7 +1858,11 @@ def record_cli_download(title, author, download, media_id, returned, state_path=
             state['skipped'].pop(key, None)
         if isinstance(state.get('allowed'), dict):
             state['allowed'].pop(key, None)
+        if returned and isinstance(state.get('borrowed'), dict):
+            state['borrowed'].pop(key, None)
         _atomic_write_state(state, path)
+    if record.get('path'):
+        led.mark_download_complete(record['path'])
     try:
         cfg = getattr(ld, 'config', None) or {}
         root = cfg.get('_DOWNLOAD_DIR') or ''

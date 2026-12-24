@@ -6129,6 +6129,7 @@ def _run(sync=False, audiobooks_root=None, recheck_days=30, limit=None, headless
                     )
                     print(f"Download directory for this book: {book_download_dir}")
                     os.makedirs(book_download_dir, exist_ok=True)
+                    led.mark_download_started(book_download_dir)
                     download_cover_image(title_metadata.get('cover_url'), book_download_dir)
                     config['_DOWNLOAD_DIR'] = book_download_dir
                     book_folder_name = os.path.basename(book_download_dir)
@@ -7167,6 +7168,7 @@ def record_interactive_download(title, author, book_dir, parts, media_ids=()):
         if not (ok and reached_end):
             print("[ledger] not recording this download: its parts did not verify to the last chapter.")
             return None
+        led.mark_download_complete(book_dir)
         cfg = config if isinstance(config, dict) else {}
         root = cfg.get('_DOWNLOAD_DIR') or resolve_audiobooks_root(cfg)[0]
         key = led.record_book(led.resolve_ledger_path(root, cfg), title, author, led.SOURCE_INTERACTIVE,

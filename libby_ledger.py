@@ -29,6 +29,9 @@ import time
 
 LEDGER_NAME = '.libby-downloaded.json'
 LEDGER_VERSION = 1
+DOWNLOADING_NAME = '.libby-downloading'
+COMPLETE_NAME = '.libby-complete'
+EXTERNAL_SCAN_TIMEOUT_S = 120
 AUDIO_EXTENSIONS = ('.mp3', '.m4b', '.m4a', '.flac', '.ogg', '.opus', '.aac', '.wma')
 PART_FILE_RE = re.compile(r'^Part_(\d+)\.mp3$', re.IGNORECASE)
 
@@ -160,6 +163,142 @@ def existing_book_roots(audiobooks_root, config=None, environ=None):
         if path not in roots:
             roots.append(path)
     return roots
+
+
+def _config_text(name, config=None, environ=None):
+    env = os.environ if environ is None else environ
+    raw = env.get(name)
+    if raw is None:
+        raw = (config or {}).get(name) or ''
+    return str(raw).strip()
+
+
+def existing_books_file(config=None, environ=None):
+    """Path of LIBBY_EXISTING_BOOKS_FILE, or '' when unset."""
+    path = _config_text('LIBBY_EXISTING_BOOKS_FILE', config, environ)
+    return os.path.abspath(os.path.expanduser(path)) if path else ''
+
+
+def external_scan_command(config=None, environ=None):
+    """Command of LIBBY_EXTERNAL_SCAN_COMMAND, or '' when unset."""
+    return _config_text('LIBBY_EXTERNAL_SCAN_COMMAND', config, environ)
+
+
+def parse_external_book_list(text):
+    """Books named by an external list.
+
+    Accepts a JSON list of {title, author, path} objects, a JSON object with a
+    "books" list, or one entry per line: a folder path, or "Title | Author".
+    Blank lines and lines starting with # are ignored.
+    """
+    text = (text or '').strip()
+    if not text:
+        return []
+    if text[0] in '[{':
+        try:
+            data = json.loads(text)
+        except ValueError:
+            data = None
+        if isinstance(data, dict):
+            data = data.get('books') or []
+        if isinstance(data, list):
+            books = []
+            for item in data:
+                if isinstance(item, str):
+                    books.extend(parse_external_book_list(item))
+                elif isinstance(item, dict) and (item.get('title') or item.get('path')):
+                    books.append({
+                        'title': str(item.get('title') or '').strip(),
+                        'author': str(item.get('author') or '').strip(),
+                        'path': str(item.get('path') or '').strip(),
+                    })
+            return books
+    books = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith('#'):
+            continue
+        if '|' in line and os.path.sep not in line.split('|', 1)[0]:
+            title, author = [part.strip() for part in line.split('|', 1)]
+            if title:
+                books.append({'title': title, 'author': author, 'path': ''})
+            continue
+        books.append({'title': '', 'author': '', 'path': line})
+    return books
+
+
+def _books_from_paths(paths):
+    """Turn folder paths into complete-book records by scanning their parents' layout."""
+    books = []
+    for path in paths:
+        path = os.path.abspath(os.path.expanduser(path))
+        if not os.path.isdir(path):
+            continue
+        parent = os.path.dirname(path)
+        # A book folder is Author/Title or Author/Series/Title. Scan from two levels up
+        # when that directory exists so the author folder is the first relative part.
+        root = os.path.dirname(parent) if os.path.basename(parent) else parent
+        scanned = scan_book_folders([root] if os.path.isdir(root) else [parent])
+        hit = next((folder for folder in scanned if os.path.abspath(folder['path']) == path and folder['complete']), None)
+        if hit:
+            books.append({'title': hit['title'], 'author': hit['author'], 'path': hit['path']})
+        else:
+            title = folder_title(os.path.basename(path))
+            author = os.path.basename(parent)
+            if title:
+                books.append({'title': title, 'author': author, 'path': path})
+    return books
+
+
+def load_external_books(config=None, environ=None, runner=None):
+    """Books from LIBBY_EXISTING_BOOKS_FILE and LIBBY_EXTERNAL_SCAN_COMMAND.
+
+    The file and the command are read on every call, so a pass sees books added
+    since the last one. A missing file or a failed command is reported and
+    skipped; the rest of the pass continues. runner(command) -> (code, stdout)
+    is for tests.
+    """
+    books = []
+    path = existing_books_file(config, environ)
+    if path:
+        try:
+            with open(path, 'r') as handle:
+                books.extend(parse_external_book_list(handle.read()))
+        except OSError as exc:
+            print(f"[ledger] could not read LIBBY_EXISTING_BOOKS_FILE {path}: {exc}")
+    command = external_scan_command(config, environ)
+    if command:
+        try:
+            if runner is None:
+                import subprocess
+                proc = subprocess.run(
+                    command, shell=True, capture_output=True, text=True,
+                    timeout=EXTERNAL_SCAN_TIMEOUT_S,
+                )
+                code, output = proc.returncode, proc.stdout
+                if code != 0:
+                    err = (proc.stderr or '').strip().splitlines()
+                    print(f"[ledger] LIBBY_EXTERNAL_SCAN_COMMAND exited {code}"
+                          + (f": {err[-1]}" if err else ''))
+                    output = ''
+            else:
+                code, output = runner(command)
+                if code != 0:
+                    print(f"[ledger] LIBBY_EXTERNAL_SCAN_COMMAND exited {code}")
+                    output = ''
+            if output:
+                books.extend(parse_external_book_list(output))
+        except Exception as exc:
+            print(f"[ledger] LIBBY_EXTERNAL_SCAN_COMMAND failed: {exc}")
+    resolved = []
+    paths = []
+    for book in books:
+        if book.get('title'):
+            resolved.append(book)
+        elif book.get('path'):
+            paths.append(book['path'])
+    resolved.extend(_books_from_paths(paths))
+    return resolved
 
 
 def history_check_enabled(config=None, environ=None):
@@ -354,18 +493,68 @@ def _audio_state(directory):
     return count, sorted(set(numbers))
 
 
-def scan_book_folders(roots, max_depth=5):
+def mark_download_started(book_dir):
+    """Write the in-progress marker before parts are fetched. Safe to call again."""
+    if not book_dir or _READ_ONLY:
+        return
+    os.makedirs(book_dir, exist_ok=True)
+    path = os.path.join(book_dir, DOWNLOADING_NAME)
+    with open(path, 'w') as handle:
+        handle.write('downloading\n')
+    complete = os.path.join(book_dir, COMPLETE_NAME)
+    try:
+        os.remove(complete)
+    except OSError:
+        pass
+
+
+def mark_download_complete(book_dir):
+    """Drop the in-progress marker and write the completion marker after verification."""
+    if not book_dir or _READ_ONLY:
+        return
+    try:
+        os.remove(os.path.join(book_dir, DOWNLOADING_NAME))
+    except OSError:
+        pass
+    try:
+        with open(os.path.join(book_dir, COMPLETE_NAME), 'w') as handle:
+            handle.write('complete\n')
+    except OSError:
+        pass
+
+
+def download_in_progress(book_dir):
+    return bool(book_dir) and os.path.isfile(os.path.join(book_dir, DOWNLOADING_NAME))
+
+
+def _under_root(path, root):
+    if not root:
+        return False
+    path = os.path.abspath(path)
+    root = os.path.abspath(root)
+    return path == root or path.startswith(root + os.sep)
+
+
+def scan_book_folders(roots, max_depth=5, download_root=None, incomplete_keys=None):
     """Folders under the roots that hold audio files directly: Author/[Series/]Title.
 
     Each entry: {'path', 'author', 'title', 'key', 'complete'}. A folder of
     Part_NN.mp3 files with gaps (or no Part_01) is a half-finished download,
     complete=False. Anything else with audio in it counts as a finished book.
+
+    Under download_root (the tool's own output folder), a folder that still has
+    .libby-downloading, or whose book is in incomplete_keys, is not complete.
+    A contiguous run of parts is not proof the download finished. Extra roots
+    from LIBBY_EXISTING_BOOK_ROOTS are left alone: those are libraries the user
+    already had, and this tool does not write markers there.
     """
+    incomplete = set(incomplete_keys or ())
     found = []
     for root in roots or ():
         root = os.path.abspath(root)
         if not os.path.isdir(root):
             continue
+        ours = _under_root(root, download_root) if download_root else False
         base_depth = root.rstrip(os.sep).count(os.sep)
         for current, dirs, _files in os.walk(root):
             dirs[:] = sorted(d for d in dirs if not d.startswith('.') and d != '@eaDir')
@@ -381,14 +570,50 @@ def scan_book_folders(roots, max_depth=5):
             relative = os.path.relpath(current, root).split(os.sep)
             author_dir = relative[0]
             title = folder_title(relative[-1])
+            key = match_keys(title, author_dir)[0]
             complete = True
             if numbers:
                 complete = numbers[0] == 1 and numbers == list(range(1, numbers[-1] + 1))
+            if ours and (download_in_progress(current) or key in incomplete
+                         or book_key(title, author_dir) in incomplete):
+                complete = False
             found.append({
                 'path': current, 'author': author_dir, 'title': title,
-                'key': match_keys(title, author_dir)[0], 'complete': complete,
+                'key': key, 'complete': complete,
             })
     return found
+
+
+def incomplete_download_keys(state):
+    """Book keys with a failed or unfinished download and no verified completion.
+
+    A completed record, including one copied from the ledger, stays finished.
+    """
+    state = state or {}
+    done = set()
+    for key, record in (state.get('completed') or {}).items():
+        if isinstance(record, dict) and record.get('finished', True) is not False:
+            done.add(key)
+    keys = set()
+    for section in ('attempts', 'errors'):
+        for key, record in (state.get(section) or {}).items():
+            if key in done:
+                continue
+            if section == 'errors' and isinstance(record, dict):
+                detail = str(record.get('detail') or '')
+                if detail and 'return' in detail.lower() and 'download' not in detail.lower():
+                    continue
+            keys.add(key)
+    for key in (state.get('borrowed') or {}):
+        if key not in done:
+            keys.add(key)
+    match = set(keys)
+    for section in ('errors', 'borrowed', 'attempts'):
+        for key in keys:
+            record = ((state.get(section) or {}).get(key) or {})
+            if isinstance(record, dict) and record.get('title'):
+                match.update(match_keys(record.get('title') or '', record.get('author') or ''))
+    return match
 
 
 def find_folder(index, title, author='', ignore_paths=()):
