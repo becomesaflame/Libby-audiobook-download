@@ -89,7 +89,9 @@ Edit `libby_config.json` and replace every placeholder. `chmod 600` keeps it rea
 | `LIBBY_HOLD_LIMIT` / `LIBBY_LOAN_LIMIT` | Account caps. Default 10. |
 | `LIBBY_RESERVE_HOLDS` / `LIBBY_RESERVE_LOANS` | Slots left unused. Default 1 each. |
 | `LIBBY_LEDGER_FILE` | Path to the finished-book ledger. Empty uses `.libby-downloaded.json` in the output root. The `--ledger PATH` flag overrides it for one run. |
-| `LIBBY_EXISTING_BOOK_ROOTS` | Extra folders of books you already have. A complete folder there counts as finished. |
+| `LIBBY_EXISTING_BOOK_ROOTS` | Extra folders of books you already have. A complete folder there counts as finished. Each sync pass rescans these folders and records newly found books in the ledger. |
+| `LIBBY_EXISTING_BOOKS_FILE` | Optional file reread on every sync pass. Each line is a book folder path, or `Title \| Author`. A JSON list of `{title, author, path}` objects is also accepted. Use this when the library list is produced elsewhere. |
+| `LIBBY_EXTERNAL_SCAN_COMMAND` | Optional command run on every sync pass. Its standard output uses the same format as `LIBBY_EXISTING_BOOKS_FILE`. Use this to refresh a remote library (for example over SSH or rclone) without putting a host name in this repo. A failed command is logged and the pass continues. |
 | `LIBBY_HISTORY_CHECK` | Read Libby's Timeline before a new borrow or hold. `true` by default. Set `false` to skip it. |
 
 Download folder precedence:
@@ -305,11 +307,11 @@ Automatic mode does not borrow, download, and return the same book twice. Before
 
 1. **State file.** The title is under `completed` in `libby_sync_state.json`. That record stays finished if the files were moved or deleted.
 2. **Ledger.** `.libby-downloaded.json` in the output root lists every book this tool downloaded, including ones from CLI mode and interactive mode. It is merged into the state file at the start of each pass. The path is `--ledger`, then `LIBBY_LEDGER_FILE`, then the output root. A book is recorded only after the download verifies. Entries match on title and author, and on the OverDrive id when one was stored.
-3. **Existing folder.** A complete `Author/[Series/]Title` folder with audio files, in the output root or in any folder named by `LIBBY_EXISTING_BOOK_ROOTS`, counts as done. A gap in the `Part_NN` files does not.
+3. **Existing folder.** A complete `Author/[Series/]Title` folder with audio files, in the output root or in any folder named by `LIBBY_EXISTING_BOOK_ROOTS`, counts as done. A gap in the `Part_NN` files does not. In the output root, a folder that still has `.libby-downloading` is not done, even when `Part_01` through `Part_NN` are contiguous: that marker is written before a download starts and removed only after the parts verify. A failed download recorded in the sync state is treated the same way until the book has a verified completion. Books already in `completed` or in the ledger stay finished.
 4. **Libby history.** The Timeline at `libbyapp.com/timeline` is read once per pass. A title borrowed before as an audiobook is not borrowed or held again. The log line starts with `[history]`, and the book is stored under `skipped` with reason `history`. The Timeline has borrows only, no returns and no media ids, and a title match can be wrong, so this is a backstop. If it cannot be read, that pass skips the check. A loan already on the shelf, or a hold that is ready, is not blocked by history. Set `LIBBY_HISTORY_CHECK` to `false` to turn it off.
 5. **Attempts cap.** Each failed download counts. After 3 failures the book is not borrowed again (`skip_attempts`).
 
-Holds and loans that are already on the shelf for a finished book are left in place. They are not cancelled.
+A loan already on the shelf for a finished book is returned only when this script borrowed it (the sync state records that borrow). A loan you borrowed yourself is left in place. Holds on a finished book are left in place unless this script placed them as edition holds for a download it finished.
 
 To download a book again on purpose:
 
